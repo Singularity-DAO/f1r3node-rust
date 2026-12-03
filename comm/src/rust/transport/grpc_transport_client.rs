@@ -17,15 +17,15 @@ use crate::rust::errors::CommError;
 use crate::rust::metrics_constants::{STREAM_OUTGOING_TIMEOUTS_METRIC, TRANSPORT_METRICS_SOURCE};
 use crate::rust::peer_node::{NodeIdentifier, PeerNode};
 use crate::rust::rp::chain_id::ChainIdCell;
-use crate::rust::transport::f1r3fly_connector::F1r3flyConnector;
+use crate::rust::transport::f1r3fly_connector::{
+    new_unreachable_peers, F1r3flyConnector, UnreachablePeers,
+};
 use crate::rust::transport::grpc_transport::{GrpcTransport, TransportLayerClientTrait};
-use crate::rust::transport::packet_ops::PacketOps;
+use crate::rust::transport::packet_ops::{OutgoingPacketCache, PacketOps};
 use crate::rust::transport::ssl_session_client_interceptor::SslSessionClientInterceptor;
 use crate::rust::transport::stream_observable::StreamObservable;
 use crate::rust::transport::transport_layer::{best_effort, Blob, TransportLayer};
 use crate::rust::utils::resolve_hostname_to_ip;
-
-type StreamCache = Arc<dashmap::DashMap<String, Vec<u8>>>;
 
 /// GRPC channel with a message buffer protecting it from resource exhaustion
 #[derive(Debug)]
@@ -39,7 +39,7 @@ pub struct BufferedGrpcStreamChannel {
         >,
     >,
     /// Buffer implementing some kind of overflow policy
-    pub buffer: StreamObservable,
+    pub buffer: Arc<StreamObservable>,
     /// Buffer subscriber handle
     pub buffer_subscriber: tokio::task::JoinHandle<()>,
     /// Max message size (to be applied to individual service clients)
@@ -53,7 +53,7 @@ impl BufferedGrpcStreamChannel {
         transport_client: TransportLayerClient<
             InterceptedService<Channel, SslSessionClientInterceptor>,
         >,
-        buffer: StreamObservable,
+        buffer: Arc<StreamObservable>,
         buffer_subscriber: tokio::task::JoinHandle<()>,
         max_message_size: i32,
     ) -> Self {
@@ -90,8 +90,9 @@ pub struct GrpcTransportClient {
     client_queue_size: i32,
     channels_map: Arc<Mutex<HashMap<PeerNode, Arc<OnceCell<Arc<BufferedGrpcStreamChannel>>>>>>,
     dns_failures: Arc<Mutex<HashMap<NodeIdentifier, String>>>,
+    unreachable_peers: UnreachablePeers,
     default_send_timeout: Duration,
-    cache: StreamCache,
+    cache: OutgoingPacketCache,
 }
 
 const MIN_PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -120,12 +121,18 @@ enum StreamOutcome {
     TimedOut,
 }
 
+#[derive(Clone, Copy)]
+enum ChannelStage {
+    Connect,
+    Request,
+}
+
 async fn send_cached_stream<T: TransportLayerClientTrait>(
     key: &str,
     client: &mut T,
     peer: &PeerNode,
     sender: &PeerNode,
-    cache: &StreamCache,
+    cache: &OutgoingPacketCache,
     network_id: &str,
     chain_id: Bytes,
     default_send_timeout: Duration,
@@ -199,9 +206,29 @@ impl GrpcTransportClient {
             client_queue_size,
             channels_map,
             dns_failures: Arc::new(Mutex::new(HashMap::new())),
+            unreachable_peers: new_unreachable_peers(),
             default_send_timeout: effective_timeout,
             cache: Arc::new(dashmap::DashMap::new()),
         })
+    }
+
+    /// Record that a peer is unreachable; returns `true` when this is the
+    /// first failure since the last success, so the caller can log the first
+    /// failure at `WARN` and later failures at `DEBUG`.
+    async fn mark_unreachable_peer(&self, peer: &PeerNode) -> bool {
+        self.unreachable_peers
+            .lock()
+            .await
+            .insert(peer.id.to_string())
+    }
+
+    /// Clear the "unreachable" mark for a peer. Returns `true` if the peer
+    /// was previously marked.
+    async fn clear_unreachable_peer(&self, peer: &PeerNode) -> bool {
+        self.unreachable_peers
+            .lock()
+            .await
+            .remove(&peer.id.to_string())
     }
 
     async fn mark_dns_failure(&self, peer: &PeerNode) -> bool {
@@ -236,12 +263,13 @@ impl GrpcTransportClient {
             f1r3fly_id_hex
         );
 
-        let f1r3fly_connector = F1r3flyConnector::new_with_timeout(
+        let f1r3fly_connector = F1r3flyConnector::new_with_timeout_and_tracker(
             self.network_id.clone(),
             &self.cert,
             &self.key,
             f1r3fly_id_hex.clone(),
             self.default_send_timeout,
+            self.unreachable_peers.clone(),
         )
         .map_err(|e| CommError::ConfigError(format!("Failed to create F1r3flyConnector: {}", e)))?;
 
@@ -285,7 +313,7 @@ impl GrpcTransportClient {
             .connect_with_connector(f1r3fly_connector)
             .await
             .map_err(|e| {
-                tracing::error!(uri = %endpoint_uri, error = %e, "F1r3flyConnector gRPC channel connect failed");
+                tracing::warn!(uri = %endpoint_uri, error = %e, "F1r3flyConnector gRPC channel connect failed");
                 CommError::InternalCommunicationError(format!(
                     "Failed to establish gRPC connection: {}",
                     e
@@ -310,21 +338,22 @@ impl GrpcTransportClient {
             self.cache.clone(),
         );
 
+        let mut subscription = buffer.subscribe().ok_or_else(|| {
+            CommError::InternalCommunicationError(
+                "Failed to create stream subscription".to_string(),
+            )
+        })?;
+
         // Create buffer subscriber
+        let buffer = Arc::new(buffer);
         let buffer_subscriber = {
             let peer_clone = peer.clone();
+            let buffer_for_task = buffer.clone();
             let cache_clone = self.cache.clone();
             let network_id = self.network_id.clone();
             let chain_id = self.chain_id.clone();
             let default_send_timeout = self.default_send_timeout;
             let packet_chunk_size = self.packet_chunk_size;
-
-            // Get subscription from buffer
-            let mut subscription = buffer.subscribe().ok_or_else(|| {
-                CommError::InternalCommunicationError(
-                    "Failed to create stream subscription".to_string(),
-                )
-            })?;
 
             // Clone the transport client for use in spawned task
             let client_for_task = Arc::new(tokio::sync::Mutex::new(transport_client.clone()));
@@ -335,7 +364,7 @@ impl GrpcTransportClient {
 
                 while let Some(stream_msg) = subscription.next().await {
                     // Call static stream_blob_file_with_client method with pre-created client
-                    let result = Self::stream_blob_file_with_client(
+                    let timed_out = Self::stream_blob_file_with_client(
                         &stream_msg.key,
                         &peer_clone,
                         &stream_msg.sender,
@@ -348,18 +377,14 @@ impl GrpcTransportClient {
                     )
                     .await;
 
-                    // Log any errors but continue processing
-                    if let Err(e) = result {
-                        tracing::debug!(
-                            "Error in stream_blob_file for key {}: {}",
-                            stream_msg.key,
-                            e
-                        );
-                    }
-
                     // Clean up cache
                     // This happens regardless of success/failure
                     cache_clone.remove(&stream_msg.key);
+                    if timed_out {
+                        let dropped = buffer_for_task.close_and_discard();
+                        tracing::warn!(peer = %peer_clone.to_address(), dropped, "Stopped outgoing stream queue after timeout");
+                        break;
+                    }
                 }
             })
         };
@@ -408,6 +433,7 @@ impl GrpcTransportClient {
                             if let Some(victim_channel_cell) = channels_map.remove(&victim) {
                                 if let Some(victim_channel) = victim_channel_cell.get() {
                                     victim_channel.buffer_subscriber.abort();
+                                    victim_channel.buffer.close_and_discard();
                                 }
                                 evicted_peer_ids.push(victim.id);
                             }
@@ -418,9 +444,17 @@ impl GrpcTransportClient {
             };
 
             if !evicted_peer_ids.is_empty() {
-                let mut failures = self.dns_failures.lock().await;
-                for peer_id in &evicted_peer_ids {
-                    failures.remove(peer_id);
+                {
+                    let mut failures = self.dns_failures.lock().await;
+                    for peer_id in &evicted_peer_ids {
+                        failures.remove(peer_id);
+                    }
+                }
+                {
+                    let mut unreachable = self.unreachable_peers.lock().await;
+                    for peer_id in &evicted_peer_ids {
+                        unreachable.remove(&peer_id.to_string());
+                    }
                 }
                 tracing::debug!(
                     "Evicted {} stale/overflow gRPC channel entries (hard max: {})",
@@ -453,12 +487,19 @@ impl GrpcTransportClient {
 
                 // Clean up: cancel subscriber and remove from map
                 channel.buffer_subscriber.abort();
+                channel.buffer.close_and_discard();
 
                 {
                     let mut channels_map = self.channels_map.lock().await;
-                    channels_map.remove(peer);
+                    if channels_map
+                        .get(peer)
+                        .is_some_and(|current| Arc::ptr_eq(current, &once_cell))
+                    {
+                        channels_map.remove(peer);
+                    }
                 }
                 self.clear_dns_failure(peer).await;
+                self.clear_unreachable_peer(peer).await;
 
                 // Retry by continuing the loop
                 continue;
@@ -484,27 +525,58 @@ impl GrpcTransportClient {
     {
         // Apply timeout to the entire operation
         let timed_operation = tokio::time::timeout(timeout, async {
-            let channel = self.get_channel(peer).await?;
+            let channel = self
+                .get_channel(peer)
+                .await
+                .map_err(|error| (error, ChannelStage::Connect))?;
 
             let client_guard = channel.transport_client.lock().await;
             let client = client_guard.clone(); // Clone the client for use
             drop(client_guard); // Release the lock immediately
 
-            let result = request(client).await?;
+            let result = request(client)
+                .await
+                .map_err(|error| (error, ChannelStage::Request))?;
 
             // Return control to caller thread
             // In Rust, this is handled automatically by the async runtime
             tokio::task::yield_now().await;
 
-            Ok::<A, CommError>(result)
+            Ok::<A, (CommError, ChannelStage)>(result)
         });
 
         // Handle timeout and other errors
         match timed_operation.await {
-            Ok(Ok(success)) => Ok(success),
-            Ok(Err(comm_error)) => {
-                if !matches!(&comm_error, CommError::DnsResolutionFailed(_, _)) {
-                    tracing::error!(peer = %peer.to_address(), error = %comm_error, "gRPC request failed");
+            Ok(Ok(success)) => {
+                if self.clear_unreachable_peer(peer).await {
+                    tracing::info!(
+                        peer = %peer.to_address(),
+                        "Reconnected to previously unreachable peer"
+                    );
+                }
+                Ok(success)
+            }
+            Ok(Err((comm_error, stage))) => {
+                match (&comm_error, stage) {
+                    (CommError::DnsResolutionFailed(_, _), _) => {}
+                    (_, ChannelStage::Connect) => {
+                        tracing::warn!(peer = %peer.to_address(), error = %comm_error, "gRPC request failed");
+                    }
+                    (CommError::PeerUnavailable(_), ChannelStage::Request) => {
+                        // A cached channel whose peer went away surfaces here
+                        // on every request while tonic keeps retrying the
+                        // broken connection. Treat it like the connect-stage
+                        // failures it reflects: warn once per peer, debug
+                        // thereafter until the peer returns.
+                        if self.mark_unreachable_peer(peer).await {
+                            tracing::warn!(peer = %peer.to_address(), error = %comm_error, "gRPC request failed");
+                        } else {
+                            tracing::debug!(peer = %peer.to_address(), error = %comm_error, "gRPC request failed");
+                        }
+                    }
+                    (_, ChannelStage::Request) => {
+                        tracing::error!(peer = %peer.to_address(), error = %comm_error, "gRPC request failed");
+                    }
                 }
                 Err(comm_error)
             }
@@ -524,11 +596,14 @@ impl GrpcTransportClient {
     ///
     /// This method uses a pre-created transport client, eliminating the need for
     /// complex connection management in spawned tasks.
+    ///
+    /// Returns true when the stream hit a deadline, so the caller stops this
+    /// peer's queue.
     async fn stream_blob_file_with_client(
         key: &str,
         peer: &PeerNode,
         sender: &PeerNode,
-        cache: &StreamCache,
+        cache: &OutgoingPacketCache,
         network_id: &str,
         chain_id: &ChainIdCell,
         default_send_timeout: Duration,
@@ -538,7 +613,7 @@ impl GrpcTransportClient {
                 TransportLayerClient<InterceptedService<Channel, SslSessionClientInterceptor>>,
             >,
         >,
-    ) -> Result<(), CommError> {
+    ) -> bool {
         let mut client_guard = client.lock().await;
         let attempt = send_cached_stream(
             key,
@@ -554,6 +629,13 @@ impl GrpcTransportClient {
         .await;
         drop(client_guard);
 
+        let timed_out = matches!(
+            &attempt,
+            Ok(StreamAttempt {
+                outcome: StreamOutcome::TimedOut | StreamOutcome::Failed(CommError::TimeOut),
+                ..
+            })
+        );
         match attempt {
             Ok(StreamAttempt {
                 packet_size,
@@ -606,11 +688,14 @@ impl GrpcTransportClient {
                 tracing::error!(key = %key, peer = %peer.to_address(), error = %error, "packet streaming failed");
             }
         }
-        Ok(())
+        timed_out
     }
 
     /// Check if a channel is terminated
     async fn is_channel_terminated(channel: &BufferedGrpcStreamChannel) -> bool {
+        if channel.buffer.is_complete() {
+            return true;
+        }
         // 1. First check: Is the buffer subscriber task finished?
         // This indicates the streaming mechanism is broken
         if channel.buffer_subscriber.is_finished() {
@@ -679,8 +764,13 @@ impl TransportLayer for GrpcTransportClient {
 
     /// Stream a blob to a peer by enqueueing it in the buffer
     async fn stream(&self, peer: &PeerNode, blob: &Blob) -> Result<(), CommError> {
-        let channel = self.get_channel(peer).await?;
-        channel.buffer.enque(blob).await
+        loop {
+            let channel = self.get_channel(peer).await?;
+            match channel.buffer.enque(blob).await {
+                Err(CommError::PeerUnavailable(_)) if channel.buffer.is_complete() => continue,
+                result => return result,
+            }
+        }
     }
 
     /// Stream a blob to multiple peers in parallel
@@ -698,15 +788,24 @@ impl TransportLayer for GrpcTransportClient {
         best_effort("stream", peers, results)
     }
 
+    fn queued_stream_bytes(&self) -> usize {
+        self.cache
+            .iter()
+            .map(|entry| entry.value().content.len())
+            .sum()
+    }
+
     /// Disconnect from a peer, shutting down any gRPC channels
     async fn disconnect(&self, peer: &PeerNode) -> Result<(), CommError> {
         self.clear_dns_failure(peer).await;
+        self.clear_unreachable_peer(peer).await;
         let mut channels_map = self.channels_map.lock().await;
         if let Some(channel_cell) = channels_map.remove(peer) {
             tracing::info!("Shutting down gRPC channel to peer {}", peer.to_address());
             // If the channel was initialized, abort its buffer subscriber
             if let Some(channel) = channel_cell.get() {
                 channel.buffer_subscriber.abort();
+                channel.buffer.close_and_discard();
             }
             // The channel itself will be dropped when removed from the map
         }
@@ -784,6 +883,23 @@ mod tests {
     }
 
     #[test]
+    fn queued_stream_bytes_sums_the_unsent_packets() {
+        let client = client(Duration::from_secs(5));
+        assert_eq!(client.queued_stream_bytes(), 0);
+
+        let packet = |len: usize| Packet {
+            type_id: "test".to_string(),
+            content: Bytes::from(vec![0; len]),
+        };
+        client.cache.insert("a".to_string(), packet(10));
+        client.cache.insert("b".to_string(), packet(32));
+        assert_eq!(client.queued_stream_bytes(), 42);
+
+        client.cache.remove("a");
+        assert_eq!(client.queued_stream_bytes(), 32);
+    }
+
+    #[test]
     fn stream_timeout_preserves_small_packet_budget_and_caps_large_packets() {
         assert_eq!(
             stream_timeout(1, Duration::from_secs(5)),
@@ -857,6 +973,24 @@ mod tests {
             }
             assert!(cache.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn unreachable_warning_state_is_per_peer_and_resets_after_reconnect() {
+        let client = client(Duration::from_secs(5));
+        let first = peer("first");
+        let second = peer("second");
+
+        // First failure for a peer returns true (newly marked -> WARN).
+        assert!(client.mark_unreachable_peer(&first).await);
+        // Subsequent failures for the same peer return false (-> DEBUG).
+        assert!(!client.mark_unreachable_peer(&first).await);
+        // A different peer tracks independently.
+        assert!(client.mark_unreachable_peer(&second).await);
+        // Clearing the peer means the next failure is a new WARN.
+        assert!(client.clear_unreachable_peer(&first).await);
+        assert!(!client.clear_unreachable_peer(&first).await);
+        assert!(client.mark_unreachable_peer(&first).await);
     }
 
     #[tokio::test]

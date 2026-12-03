@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use casper::rust::api::block_api::{
-    BlockAPI, DeployNotFoundError, InvalidHashError, InvalidPublicKeyError,
+    BlockAPI, DeployNotFoundError, DeployValidationError, InvalidHashError, InvalidPublicKeyError,
 };
 use casper::rust::api::block_report_api::BlockReportAPI;
 use casper::rust::engine::engine_cell::EngineCell;
@@ -14,20 +14,20 @@ use casper::rust::ProposeFunction;
 use comm::rust::discovery::node_discovery::NodeDiscovery;
 use comm::rust::rp::connect::ConnectionsCell;
 use crypto::rust::public_key::PublicKey;
-use crypto::rust::signatures::signatures_alg::SignaturesAlgFactory;
-use crypto::rust::signatures::signed::Signed;
 use eyre::{eyre, Result};
 use hex;
 use models::casper::LightBlockInfo;
-use models::rust::casper::protocol::casper_message::DeployData;
 use models::rust::deploy_parameters::{DeployParameter, RholangValue};
+use models::rust::deploy_request::DeployRequest;
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
+use shared::rust::token_amount::TokenAmount;
 use tokio::time::sleep;
 use tracing::warn;
 use utoipa::ToSchema;
 
 use crate::rust::api::serde_types::block_info::BlockInfoSerde;
+use crate::rust::api::serde_types::blocks_by_heights_response::BlocksByHeightsResponseSerde;
 use crate::rust::api::serde_types::deploy_info::TransferInfoSerde;
 use crate::rust::api::serde_types::light_block_info::LightBlockInfoSerde;
 use crate::rust::web::block_info_enricher::extract_transfers_from_report;
@@ -119,13 +119,21 @@ pub trait WebApi {
         use_pre_state_hash: bool,
     ) -> Result<RhoDataResponse>;
 
-    /// Get blocks by height range
+    /// Get blocks by height range. The envelope carries `pruned`
+    /// entries (`block_height <= prune_floor`, permanent on this node)
+    /// and `unavailable` entries (`block_height > prune_floor`, body
+    /// missing but the retention sweep has not reached the height —
+    /// retry may succeed), plus the `prune_floor` captured at the
+    /// moment of the walk. The route turns this into either the
+    /// pre-#1087 bare array (default) or the full envelope
+    /// (`include_missing=true`); the trait always returns the envelope
+    /// so the handler can decide the wire shape.
     async fn get_blocks_by_heights(
         &self,
         start_block_number: i64,
         end_block_number: i64,
         view: ViewMode,
-    ) -> Result<Vec<BlockInfoSerde>>;
+    ) -> Result<BlocksByHeightsResponseSerde>;
 
     /// Check if a block is finalized
     async fn is_finalized(&self, hash: String) -> Result<bool>;
@@ -134,6 +142,15 @@ pub trait WebApi {
     async fn deploy_finalization_status(
         &self,
         deploy_sig_hex: String,
+    ) -> Result<DeployFinalizationStatusJson>;
+
+    /// Reconcile a never-observed deploy (#1103): the caller POSTs the same
+    /// saved signed deploy JSON it submitted, and a sig the register has
+    /// never observed is judged against the floor of the adopted last
+    /// finalized block. The response carries that verdict basis.
+    async fn deploy_finalization_status_reconciled(
+        &self,
+        request: DeployRequest,
     ) -> Result<DeployFinalizationStatusJson>;
 
     /// Bulk snapshot of pending deploys (deploy_storage + rejected-recovery
@@ -207,6 +224,12 @@ pub struct DeployFinalizationStatusJson {
     /// Hex-encoded block hash. Absent (`null`) when the deploy has never
     /// been included in any block.
     pub latest_block_hash: Option<String>,
+    /// Verdict basis (#1103): hex-encoded hash and height of the floor of
+    /// the adopted last finalized block a reconciled never-observed verdict
+    /// was judged against. Absent (`null`) on pure register lookups and
+    /// when this node could not resolve a floor.
+    pub basis_block_hash: Option<String>,
+    pub basis_block_height: Option<i64>,
 }
 
 /// JSON-serializable view of a single pending deploy.
@@ -215,7 +238,7 @@ pub struct PendingDeployJson {
     pub term: String,
     pub timestamp: i64,
     #[serde(rename = "phloPrice")]
-    pub phlo_price: i64,
+    pub phlo_price: String,
     #[serde(rename = "phloLimit")]
     pub phlo_limit: i64,
     #[serde(rename = "validAfterBlockNumber")]
@@ -266,7 +289,7 @@ pub struct WebApiImpl {
     dev_mode: bool,
     network_id: String,
     shard_id: String,
-    min_phlo_price: i64,
+    min_phlo_price: TokenAmount,
     native_token_name: String,
     native_token_symbol: String,
     native_token_decimals: u32,
@@ -290,7 +313,7 @@ impl WebApiImpl {
         dev_mode: bool,
         network_id: String,
         shard_id: String,
-        min_phlo_price: i64,
+        min_phlo_price: TokenAmount,
         native_token_name: String,
         native_token_symbol: String,
         native_token_decimals: u32,
@@ -533,15 +556,19 @@ impl WebApi for WebApiImpl {
 
         // Advertise the floor admission and validity actually enforce — the
         // chain-adopted value; local conf only until casper is up.
-        let min_phlo_price = match self.engine_cell.get().await.with_casper() {
-            Some(casper) => casper.casper_shard_conf().min_phlo_price,
-            None => self.min_phlo_price,
+        let (min_phlo_price, epoch_length) = match self.engine_cell.get().await.with_casper() {
+            Some(casper) => (
+                casper.casper_shard_conf().min_phlo_price.clone(),
+                casper.casper_shard_conf().epoch_length,
+            ),
+            None => (self.min_phlo_price.clone(), self.epoch_length),
         };
-        let current_epoch = if self.epoch_length > 0 && lfb_number >= 0 {
-            lfb_number / self.epoch_length as i64
+        let current_epoch = if epoch_length > 0 && lfb_number >= 0 {
+            lfb_number / epoch_length as i64
         } else {
             0
         };
+        let pacing = DeployPacing::read(&self.engine_cell).await?;
 
         Ok(ApiStatus {
             version: VersionInfo {
@@ -553,7 +580,7 @@ impl WebApi for WebApiImpl {
             shard_id: self.shard_id.clone(),
             peers,
             nodes,
-            min_phlo_price,
+            min_phlo_price: min_phlo_price.to_string(),
             peer_list,
             native_token_name: self.native_token_name.clone(),
             native_token_symbol: self.native_token_symbol.clone(),
@@ -563,7 +590,12 @@ impl WebApi for WebApiImpl {
             is_read_only: self.is_node_read_only,
             is_ready,
             current_epoch,
-            epoch_length: self.epoch_length,
+            epoch_length,
+            latest_block_number: pacing.map(|p| p.latest_block_number),
+            deploy_lifespan: pacing.map(|p| p.deploy_lifespan),
+            max_user_deploys_per_block: pacing.map(|p| p.max_user_deploys_per_block),
+            max_parent_depth: pacing.map(|p| p.max_parent_depth),
+            max_phlo_limit: pacing.map(|p| p.max_phlo_limit),
         })
     }
 
@@ -578,8 +610,12 @@ impl WebApi for WebApiImpl {
         let names = if let Some(req) = request {
             let deployer_bytes = hex::decode(&req.deployer)
                 .map_err(|e| eyre!("Deployer is not valid hex format: {}", e))?;
-            let name_bytes =
-                BlockAPI::preview_private_names(&deployer_bytes, req.timestamp, req.name_qty)?;
+            let name_bytes = BlockAPI::preview_private_names(
+                &deployer_bytes,
+                req.timestamp,
+                req.valid_after_block_number,
+                req.name_qty,
+            )?;
             name_bytes.into_iter().map(hex::encode).collect()
         } else {
             vec![]
@@ -589,8 +625,11 @@ impl WebApi for WebApiImpl {
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
-        // Convert request to signed deploy
-        let signed_deploy = to_signed_deploy(&request)?;
+        let signed_deploy = request.to_signed().map_err(|error| {
+            eyre::Report::new(DeployValidationError {
+                message: error.to_string(),
+            })
+        })?;
 
         // Deploy using BlockAPI
         BlockAPI::deploy(
@@ -816,31 +855,25 @@ impl WebApi for WebApiImpl {
         start_block_number: i64,
         end_block_number: i64,
         view: ViewMode,
-    ) -> Result<Vec<BlockInfoSerde>> {
+    ) -> Result<BlocksByHeightsResponseSerde> {
         if view == ViewMode::Full {
-            let blocks = BlockAPI::get_blocks_by_heights_full(
+            let response = BlockAPI::get_blocks_by_heights_full(
                 &self.engine_cell,
                 start_block_number,
                 end_block_number,
                 self.api_max_blocks_limit,
             )
             .await?;
-            Ok(blocks
-                .into_iter()
-                .map(BlockInfoSerde::try_from)
-                .collect::<Result<Vec<_>, _>>()?)
+            BlocksByHeightsResponseSerde::from_full(response)
         } else {
-            let blocks = BlockAPI::get_blocks_by_heights(
+            let response = BlockAPI::get_blocks_by_heights(
                 &self.engine_cell,
                 start_block_number,
                 end_block_number,
                 self.api_max_blocks_limit,
             )
             .await?;
-            Ok(blocks
-                .into_iter()
-                .map(|block| BlockInfoSerde::from_light(LightBlockInfoSerde::from(block)))
-                .collect())
+            Ok(BlocksByHeightsResponseSerde::from_light(response))
         }
     }
 
@@ -863,6 +896,34 @@ impl WebApi for WebApiImpl {
             state: deploy_state_json_label(status.state).to_string(),
             rejection_count: status.rejection_count,
             latest_block_hash: status.latest_block_hash.map(|h| hex::encode(&h)),
+            basis_block_hash: None,
+            basis_block_height: None,
+        })
+    }
+
+    async fn deploy_finalization_status_reconciled(
+        &self,
+        request: DeployRequest,
+    ) -> Result<DeployFinalizationStatusJson> {
+        let signed_deploy = request.to_signed().map_err(|error| {
+            eyre::Report::new(DeployValidationError {
+                message: error.to_string(),
+            })
+        })?;
+        let sig = signed_deploy.sig.clone();
+        let reconciled = BlockAPI::deploy_finalization_status_reconciled(
+            &self.engine_cell,
+            &sig,
+            Some(&signed_deploy),
+            &self.shard_id,
+        )
+        .await?;
+        Ok(DeployFinalizationStatusJson {
+            state: deploy_state_json_label(reconciled.status.state).to_string(),
+            rejection_count: reconciled.status.rejection_count,
+            latest_block_hash: reconciled.status.latest_block_hash.map(|h| hex::encode(&h)),
+            basis_block_hash: reconciled.basis.as_ref().map(|f| hex::encode(&f.hash)),
+            basis_block_height: reconciled.basis.as_ref().map(|f| f.block_number),
         })
     }
 
@@ -892,7 +953,7 @@ impl WebApi for WebApiImpl {
                 PendingDeployJson {
                     term: dd.term.clone(),
                     timestamp: dd.time_stamp,
-                    phlo_price: dd.phlo_price,
+                    phlo_price: dd.phlo_price.to_string(),
                     phlo_limit: dd.phlo_limit,
                     valid_after_block_number: dd.valid_after_block_number,
                     shard_id: dd.shard_id.clone(),
@@ -994,24 +1055,23 @@ impl WebApi for WebApiImpl {
             .await?;
 
         let mut validators = Vec::new();
-        let mut total_stake = BigInt::from(0);
         let mut total_self_stake = BigInt::from(0);
         let mut total_delegated_stake = BigInt::from(0);
 
         for (public_key, effective_stake) in effective_bonds {
             let self_stake = self_bonds.get(&public_key).cloned().unwrap_or_default();
             let delegated_stake = &effective_stake - &self_stake;
-            total_stake += &effective_stake;
             total_self_stake += &self_stake;
             total_delegated_stake += &delegated_stake;
             validators.push(ValidatorInfo {
                 public_key,
-                stake: effective_stake,
-                self_stake,
-                delegated_stake,
+                stake: TokenAmount::new(effective_stake).map_err(|e| eyre!(e))?,
+                self_stake: TokenAmount::new(self_stake).map_err(|e| eyre!(e))?,
+                delegated_stake: TokenAmount::new(delegated_stake).map_err(|e| eyre!(e))?,
             });
         }
 
+        let total_stake = sum_validator_stakes(&validators);
         Ok(ValidatorsResponse {
             validators,
             total_stake,
@@ -1064,8 +1124,15 @@ impl WebApi for WebApiImpl {
     async fn get_epoch(&self, block_hash: Option<String>) -> Result<EpochResponse> {
         let (resolved_hash, block_number) = self.resolve_block(block_hash).await?;
 
-        let epoch_length = self.epoch_length as i64;
-        let quarantine_length = self.quarantine_length as i64;
+        let (epoch_length, quarantine_length) = match self.engine_cell.get().await.with_casper() {
+            Some(casper) => {
+                let conf = casper.casper_shard_conf();
+                (conf.epoch_length, conf.quarantine_length)
+            }
+            None => (self.epoch_length, self.quarantine_length),
+        };
+        let epoch_length = i64::from(epoch_length);
+        let quarantine_length = i64::from(quarantine_length);
 
         let current_epoch = if epoch_length > 0 {
             block_number / epoch_length
@@ -1187,9 +1254,9 @@ impl WebApi for WebApiImpl {
         Ok(ValidatorStatusResponse {
             public_key: pubkey,
             is_bonded,
-            stake: effective_stake,
-            self_stake,
-            delegated_stake,
+            stake: effective_stake.map(TokenAmount::new).transpose().map_err(|e| eyre!(e))?,
+            self_stake: self_stake.map(TokenAmount::new).transpose().map_err(|e| eyre!(e))?,
+            delegated_stake: delegated_stake.map(TokenAmount::new).transpose().map_err(|e| eyre!(e))?,
             block_number,
             block_hash: resolved_hash,
         })
@@ -1233,9 +1300,13 @@ pub enum RhoExpr {
         data: bool,
     },
     ExprInt {
+        #[serde(with = "shared::rust::decimal::signed")]
+        #[schema(value_type = String)]
         data: i64,
     },
     ExprUint64 {
+        #[serde(with = "shared::rust::decimal::signed")]
+        #[schema(value_type = String)]
         data: u64,
     },
     ExprInt32 {
@@ -1409,15 +1480,6 @@ pub enum RhoUnforg {
 
 // API request & response types
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DeployRequest {
-    pub data: DeployData,
-    pub deployer: String,
-    pub signature: String,
-    #[serde(rename = "sigAlgorithm")]
-    pub sig_algorithm: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ExploreDeployRequest {
     pub term: String,
     #[serde(rename = "blockHash")]
@@ -1492,6 +1554,8 @@ pub struct RhoDataResponse {
 pub struct PrepareRequest {
     pub deployer: String,
     pub timestamp: i64,
+    #[serde(rename = "validAfterBlockNumber")]
+    pub valid_after_block_number: i64,
     #[serde(rename = "nameQty")]
     pub name_qty: i32,
 }
@@ -1533,7 +1597,7 @@ pub struct ApiStatus {
     pub peers: i32,
     pub nodes: i32,
     #[serde(rename = "minPhloPrice")]
-    pub min_phlo_price: i64,
+    pub min_phlo_price: String,
     #[serde(rename = "peerList")]
     pub peer_list: Vec<PeerInfoData>,
     /// Full display name of the native token. Baked into genesis state via
@@ -1564,6 +1628,50 @@ pub struct ApiStatus {
     /// Blocks per epoch, from genesis configuration.
     #[serde(rename = "epochLength")]
     pub epoch_length: i32,
+    /// Number of the next block: the highest block number in this node's DAG
+    /// plus one. `null` until casper is up.
+    #[serde(rename = "latestBlockNumber")]
+    pub latest_block_number: Option<i64>,
+    /// Blocks a deploy stays includable after its `validAfterBlockNumber`.
+    /// `null` until casper is up.
+    #[serde(rename = "deployLifespan")]
+    pub deploy_lifespan: Option<i64>,
+    /// Most user deploys one block carries. `null` until casper is up.
+    #[serde(rename = "maxUserDeploysPerBlock")]
+    pub max_user_deploys_per_block: Option<u32>,
+    /// How far below the tip a block may cite. `null` until casper is up.
+    #[serde(rename = "maxParentDepth")]
+    pub max_parent_depth: Option<i32>,
+    /// Largest phlo limit a deploy may declare. `null` until casper is up.
+    #[serde(rename = "maxPhloLimit")]
+    pub max_phlo_limit: Option<i64>,
+}
+
+/// The chain values a deploy client needs to pace and window its deploys,
+/// read from the running casper instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeployPacing {
+    pub latest_block_number: i64,
+    pub deploy_lifespan: i64,
+    pub max_user_deploys_per_block: u32,
+    pub max_parent_depth: i32,
+    pub max_phlo_limit: i64,
+}
+
+impl DeployPacing {
+    pub async fn read(engine_cell: &EngineCell) -> Result<Option<Self>> {
+        let Some(casper) = engine_cell.get().await.with_casper() else {
+            return Ok(None);
+        };
+        let shard_conf = casper.casper_shard_conf();
+        Ok(Some(Self {
+            latest_block_number: casper.block_dag().await?.latest_block_number(),
+            deploy_lifespan: shard_conf.deploy_lifespan,
+            max_user_deploys_per_block: shard_conf.max_user_deploys_per_block,
+            max_parent_depth: shard_conf.max_parent_depth,
+            max_phlo_limit: shard_conf.max_phlo_limit,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1601,7 +1709,7 @@ pub struct DeployResponse {
     #[serde(skip_serializing_if = "Option::is_none", rename = "systemDeployError")]
     pub system_deploy_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "phloPrice")]
-    pub phlo_price: Option<i64>,
+    pub phlo_price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "phloLimit")]
     pub phlo_limit: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "sigAlgorithm")]
@@ -1658,17 +1766,14 @@ pub struct RegistryResponse {
 pub struct ValidatorInfo {
     #[serde(rename = "publicKey")]
     pub public_key: String,
-    #[serde(with = "models::rust::serde_helpers::decimal_bigint")]
     #[schema(value_type = String)]
-    pub stake: BigInt,
+    pub stake: TokenAmount,
     #[serde(rename = "selfStake")]
-    #[serde(with = "models::rust::serde_helpers::decimal_bigint")]
     #[schema(value_type = String)]
-    pub self_stake: BigInt,
+    pub self_stake: TokenAmount,
     #[serde(rename = "delegatedStake")]
-    #[serde(with = "models::rust::serde_helpers::decimal_bigint")]
     #[schema(value_type = String)]
-    pub delegated_stake: BigInt,
+    pub delegated_stake: TokenAmount,
 }
 
 /// Active validator set response
@@ -1676,15 +1781,15 @@ pub struct ValidatorInfo {
 pub struct ValidatorsResponse {
     pub validators: Vec<ValidatorInfo>,
     #[serde(rename = "totalStake")]
-    #[serde(with = "models::rust::serde_helpers::decimal_bigint")]
+    #[serde(with = "shared::rust::decimal::unsigned")]
     #[schema(value_type = String)]
     pub total_stake: BigInt,
     #[serde(rename = "totalSelfStake")]
-    #[serde(with = "models::rust::serde_helpers::decimal_bigint")]
+    #[serde(with = "shared::rust::decimal::unsigned")]
     #[schema(value_type = String)]
     pub total_self_stake: BigInt,
     #[serde(rename = "totalDelegatedStake")]
-    #[serde(with = "models::rust::serde_helpers::decimal_bigint")]
+    #[serde(with = "shared::rust::decimal::unsigned")]
     #[schema(value_type = String)]
     pub total_delegated_stake: BigInt,
     #[serde(rename = "blockNumber")]
@@ -1765,6 +1870,13 @@ pub struct DelegatorStateResponse {
     pub block_hash: String,
 }
 
+fn sum_validator_stakes(validators: &[ValidatorInfo]) -> BigInt {
+    validators
+        .iter()
+        .map(|validator| validator.stake.as_bigint())
+        .sum()
+}
+
 /// Epoch info response
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct EpochResponse {
@@ -1823,17 +1935,14 @@ pub struct ValidatorStatusResponse {
     pub public_key: String,
     #[serde(rename = "isBonded")]
     pub is_bonded: bool,
-    #[serde(with = "models::rust::serde_helpers::optional_decimal_bigint")]
     #[schema(value_type = Option<String>)]
-    pub stake: Option<BigInt>,
+    pub stake: Option<TokenAmount>,
     #[serde(rename = "selfStake")]
-    #[serde(with = "models::rust::serde_helpers::optional_decimal_bigint")]
     #[schema(value_type = Option<String>)]
-    pub self_stake: Option<BigInt>,
+    pub self_stake: Option<TokenAmount>,
     #[serde(rename = "delegatedStake")]
-    #[serde(with = "models::rust::serde_helpers::optional_decimal_bigint")]
     #[schema(value_type = Option<String>)]
-    pub delegated_stake: Option<BigInt>,
+    pub delegated_stake: Option<TokenAmount>,
     #[serde(rename = "blockNumber")]
     pub block_number: i64,
     #[serde(rename = "blockHash")]
@@ -2066,39 +2175,6 @@ fn delegator_state_from_snapshot(
         block_number: snapshot.block_number,
         block_hash: snapshot.block_hash,
     }
-}
-
-// Conversion functions
-
-/// Convert DeployRequest to Signed DeployData
-fn to_signed_deploy(request: &DeployRequest) -> Result<Signed<DeployData>> {
-    models::rust::deploy_parameters::validate_parameters(&request.data.parameters)
-        .map_err(|error| eyre!("Invalid deploy parameters: {}", error))?;
-    // Decode hex strings
-    let pk_bytes = hex::decode(&request.deployer)
-        .map_err(|e| eyre!("Public key is not valid base16 format: {}", e))?;
-
-    let sig_bytes = hex::decode(&request.signature)
-        .map_err(|e| eyre!("Signature is not valid base16 format: {}", e))?;
-
-    // Create public key
-    let pk = PublicKey::from_bytes(&pk_bytes);
-
-    // Look up signature algorithm by name
-    let sig_alg = SignaturesAlgFactory::apply(&request.sig_algorithm).ok_or_else(|| {
-        eyre!(
-            "Signature algorithm not supported: {}",
-            request.sig_algorithm
-        )
-    })?;
-
-    // Create DeployData (use the data from request)
-    let deploy_data = request.data.clone();
-
-    // Create signed deploy
-    Signed::from_signed_data(deploy_data, pk, sig_bytes.into(), sig_alg)
-        .map_err(|e| eyre!("Invalid signature: {}", e))?
-        .ok_or_else(|| eyre!("Failed to create signed deploy"))
 }
 
 // Conversion functions for protobuf generated types
@@ -2502,6 +2578,7 @@ mod tests {
     use models::rhoapi::{
         Bundle, EList, EMap, ESet, ETuple, GDeployId, GDeployerId, GPrivate, KeyValuePair,
     };
+    use models::rust::casper::protocol::casper_message::DeployData;
     use models::rust::deploy_parameters::RholangValue;
     use rholang::rust::interpreter::compiler::compiler::Compiler;
 
@@ -2583,33 +2660,132 @@ mod tests {
     }
 
     #[test]
-    fn deploy_request_uses_the_protobuf_algorithm_contract() {
-        let deploy = Signed::create(
-            DeployData {
-                term: "Nil".to_string(),
-                time_stamp: 0,
-                phlo_price: 1,
-                phlo_limit: 100_000,
-                valid_after_block_number: 0,
-                shard_id: "root".to_string(),
-                expiration_timestamp: None,
-                parameters: Vec::new(),
-            },
-            Box::new(crypto::rust::signatures::secp256k1::Secp256k1),
-            crypto::rust::private_key::PrivateKey::from_bytes(&[1; 32]),
-        )
+    fn validator_json_uses_canonical_uint256_stakes() {
+        let max = TokenAmount::max().into_bigint();
+        for stake in [
+            "0".to_string(),
+            (BigInt::from(1) << 128usize).to_string(),
+            max.to_string(),
+        ] {
+            let info = serde_json::json!({"publicKey": "validator", "stake": stake});
+            let value: ValidatorInfo = serde_json::from_value(info.clone()).unwrap();
+            assert_eq!(serde_json::to_value(value).unwrap(), info);
+            let status = serde_json::json!({"publicKey": "validator", "isBonded": true,
+                "stake": stake, "blockNumber": 0, "blockHash": "hash"});
+            let value: ValidatorStatusResponse = serde_json::from_value(status.clone()).unwrap();
+            assert_eq!(serde_json::to_value(value).unwrap(), status);
+        }
+        for stake in [
+            serde_json::json!(0),
+            serde_json::json!(-5),
+            serde_json::json!("-5"),
+            serde_json::json!("-0"),
+            serde_json::json!("007"),
+            serde_json::json!("+1"),
+            serde_json::json!("1e2"),
+            serde_json::json!((max + 1u8).to_string()),
+        ] {
+            assert!(serde_json::from_value::<ValidatorInfo>(serde_json::json!(
+                {"publicKey": "validator", "stake": stake}))
+            .is_err());
+            assert!(
+                serde_json::from_value::<ValidatorStatusResponse>(serde_json::json!(
+                {"publicKey": "validator", "isBonded": true, "stake": stake,
+                 "blockNumber": 0, "blockHash": "hash"}))
+                .is_err()
+            );
+        }
+        let status: ValidatorStatusResponse = serde_json::from_value(serde_json::json!(
+            {"publicKey": "validator", "isBonded": false, "stake": null,
+             "blockNumber": 0, "blockHash": "hash"}))
         .unwrap();
-        let mut request = DeployRequest {
-            data: deploy.data.clone(),
-            deployer: hex::encode(&deploy.pk.bytes),
-            signature: hex::encode(&deploy.sig),
-            sig_algorithm: deploy.sig_algorithm.name(),
+        assert!(status.stake.is_none());
+        let total = TokenAmount::max().into_bigint() * 2u8;
+        let response: ValidatorsResponse = serde_json::from_value(serde_json::json!(
+            {"validators": [], "totalStake": total.to_string(), "blockNumber": 0, "blockHash": "hash"})).unwrap();
+        assert_eq!(response.total_stake, total);
+    }
+
+    #[test]
+    fn nested_integer_boundaries_remain_exact_in_json() {
+        let expr = RhoExpr::ExprList {
+            data: vec![
+                RhoExpr::ExprInt { data: i64::MIN },
+                RhoExpr::ExprInt { data: i64::MAX },
+                RhoExpr::ExprUint64 { data: u64::MAX },
+                RhoExpr::ExprMap {
+                    data: HashMap::from([("key".to_string(), RhoExpr::ExprTuple {
+                        data: vec![RhoExpr::ExprUint64 {
+                            data: (1 << 53) + 1,
+                        }],
+                    })]),
+                },
+            ],
         };
-        assert_eq!(to_signed_deploy(&request).unwrap(), deploy);
-        request.sig_algorithm = "ed25519".to_string();
+        let expected = serde_json::json!({"ExprList": {"data": [
+            {"ExprInt": {"data": "-9223372036854775808"}},
+            {"ExprInt": {"data": "9223372036854775807"}},
+            {"ExprUint64": {"data": "18446744073709551615"}},
+            {"ExprMap": {"data": {"key": {"ExprTuple": {"data": [
+                {"ExprUint64": {"data": "9007199254740993"}}
+            ]}}}}}
+        ]}});
+        assert_eq!(serde_json::to_value(&expr).unwrap(), expected);
+        let restored: RhoExpr = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+        for number in [serde_json::json!(1), serde_json::json!(u64::MAX)] {
+            assert!(serde_json::from_value::<RhoExpr>(
+                serde_json::json!({"ExprInt": {"data": number}})
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn validator_totals_preserve_sums_above_uint256() {
+        let validator = |stake: TokenAmount| ValidatorInfo {
+            public_key: "validator".to_string(),
+            self_stake: stake.clone(),
+            delegated_stake: 0.into(),
+            stake,
+        };
+        assert_eq!(sum_validator_stakes(&[]), BigInt::from(0));
+        let max = TokenAmount::max();
+        let validators = vec![
+            validator(max.clone()),
+            validator(max.clone()),
+            validator(1.into()),
+        ];
+        let total_stake = sum_validator_stakes(&validators);
+        assert_eq!(total_stake, max.to_bigint() * 2 + 1);
+        let json = serde_json::to_value(ValidatorsResponse {
+            validators,
+            total_self_stake: total_stake.clone(),
+            total_delegated_stake: 0.into(),
+            total_stake: total_stake.clone(),
+            block_number: 1,
+            block_hash: "block".to_string(),
+        })
+        .unwrap();
+        assert_eq!(json["totalStake"], total_stake.to_string());
+        assert_eq!(json["validators"][0]["stake"], max.to_string());
+    }
+
+    #[test]
+    fn optional_validator_stake_serializes_as_null_or_decimal_string() {
+        let response = |stake: Option<TokenAmount>| ValidatorStatusResponse {
+            public_key: "validator".to_string(),
+            is_bonded: stake.is_some(),
+            self_stake: stake.clone(),
+            delegated_stake: stake.as_ref().map(|_| 0.into()),
+            stake,
+            block_number: 1,
+            block_hash: "block".to_string(),
+        };
+        assert!(serde_json::to_value(response(None)).unwrap()["stake"].is_null());
         assert_eq!(
-            to_signed_deploy(&request).unwrap_err().to_string(),
-            "Signature algorithm not supported: ed25519"
+            serde_json::to_value(response(Some(TokenAmount::max()))).unwrap()["stake"],
+            TokenAmount::max().to_string()
         );
     }
 
@@ -2631,7 +2807,7 @@ mod tests {
             response.stake
         );
         let pending = PendingUndelegationInfo {
-            amount: response.stake,
+            amount: response.stake.into_bigint(),
             unlock_block: 7,
         };
         let json = serde_json::to_value(&pending).unwrap();
@@ -2641,6 +2817,79 @@ mod tests {
             serde_json::from_value::<PendingUndelegationInfo>(json).unwrap(),
             pending
         );
+    }
+
+    #[test]
+    fn public_and_admin_schemas_describe_exact_integer_strings() {
+        use utoipa::OpenApi;
+
+        use crate::rust::web::web_api_docs::{AdminApi, PublicApi};
+
+        for api in [PublicApi::openapi(), AdminApi::openapi()] {
+            let json = serde_json::to_value(api).unwrap();
+            let schemas = &json["components"]["schemas"];
+            for variant in ["ExprInt", "ExprUint64"] {
+                let schema = schemas["RhoExpr"]["oneOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|s| s["properties"].get(variant))
+                    .unwrap();
+                assert_eq!(schema["properties"]["data"]["type"], "string", "{variant}");
+                assert!(
+                    schema["properties"]["data"].get("format").is_none(),
+                    "{variant}"
+                );
+            }
+            for (name, field) in [
+                ("ValidatorInfo", "stake"),
+                ("ValidatorsResponse", "totalStake"),
+                ("BondInfoJson", "stake"),
+                ("TransferInfoSerde", "amount"),
+                ("BalanceResponse", "balance"),
+                ("ApiStatus", "minPhloPrice"),
+                ("DeployInfoSerde", "phloPrice"),
+                ("PendingDeployJson", "phloPrice"),
+            ] {
+                assert_eq!(
+                    schemas[name]["properties"][field]["type"], "string",
+                    "{name}"
+                );
+                assert!(
+                    schemas[name]["properties"][field].get("format").is_none(),
+                    "{name}"
+                );
+            }
+            assert!(
+                schemas["ValidatorStatusResponse"]["properties"]["stake"]["type"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!("string"))
+            );
+            assert!(schemas["DeployResponse"]["properties"]["phloPrice"]["type"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("string")));
+        }
+    }
+
+    #[test]
+    fn pending_deploy_phlo_price_stays_exact_in_json() {
+        let pending = PendingDeployJson {
+            term: "Nil".to_string(),
+            timestamp: 1,
+            phlo_price: TokenAmount::max().to_string(),
+            phlo_limit: 1,
+            valid_after_block_number: 0,
+            shard_id: "root".to_string(),
+            deployer: "04aa".to_string(),
+            sig: "aa".to_string(),
+            sig_algorithm: "secp256k1".to_string(),
+            expiration_timestamp: None,
+            is_rejected: false,
+        };
+        let json = serde_json::to_value(pending).unwrap();
+        assert_eq!(json["phloPrice"], TokenAmount::max().to_string());
     }
 
     #[test]
@@ -2658,7 +2907,7 @@ mod tests {
             deployer: Some("deployer1".to_string()),
             term: Some("new ret in { ret!(42) }".to_string()),
             system_deploy_error: Some(String::new()),
-            phlo_price: Some(10),
+            phlo_price: Some((10).to_string()),
             phlo_limit: Some(100000),
             sig_algorithm: Some("secp256k1".to_string()),
             valid_after_block_number: Some(0),
@@ -2677,7 +2926,7 @@ mod tests {
         assert_eq!(json["rejectionCount"], 0);
         assert!(json.get("deployer").is_some());
         assert!(json.get("term").is_some());
-        assert!(json.get("phloPrice").is_some());
+        assert_eq!(json["phloPrice"], "10");
         assert!(json.get("phloLimit").is_some());
         assert!(json.get("transfers").is_some());
         assert!(json.get("parameters").is_none());
@@ -2737,7 +2986,7 @@ mod tests {
             data: DeployData {
                 term: "contract".to_string(),
                 time_stamp: 1234567890,
-                phlo_price: 1,
+                phlo_price: (1).into(),
                 phlo_limit: 1000000,
                 valid_after_block_number: 0,
                 shard_id: "".to_string(),
@@ -3282,7 +3531,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             as_json(&not),
-            serde_json::json!({"ExprNot": {"data": {"ExprInt": {"data": 1}}}})
+            serde_json::json!({"ExprNot": {"data": {"ExprInt": {"data": "1"}}}})
         );
 
         let neg = expr_from_expr_proto(Expr {
@@ -3311,8 +3560,8 @@ mod tests {
         assert_eq!(
             as_json(&plus),
             serde_json::json!({"ExprPlus": {
-                "left": {"ExprInt": {"data": 1}},
-                "right": {"ExprInt": {"data": 2}},
+                "left": {"ExprInt": {"data": "1"}},
+                "right": {"ExprInt": {"data": "2"}},
             }})
         );
 
@@ -3434,8 +3683,8 @@ mod tests {
                 json.get(expected_variant).is_some(),
                 "expected {expected_variant}, got {json}"
             );
-            assert_eq!(json[expected_variant]["left"]["ExprInt"]["data"], 1);
-            assert_eq!(json[expected_variant]["right"]["ExprInt"]["data"], 2);
+            assert_eq!(json[expected_variant]["left"]["ExprInt"]["data"], "1");
+            assert_eq!(json[expected_variant]["right"]["ExprInt"]["data"], "2");
         }
     }
 
@@ -3451,8 +3700,8 @@ mod tests {
         })
         .unwrap();
         let json = as_json(&matches_expr);
-        assert_eq!(json["ExprMatches"]["target"]["ExprInt"]["data"], 1);
-        assert_eq!(json["ExprMatches"]["pattern"]["ExprInt"]["data"], 2);
+        assert_eq!(json["ExprMatches"]["target"]["ExprInt"]["data"], "1");
+        assert_eq!(json["ExprMatches"]["pattern"]["ExprInt"]["data"], "2");
 
         let method_expr = expr_from_expr_proto(Expr {
             expr_instance: Some(ExprInstance::EMethodBody(EMethod {
@@ -3759,115 +4008,6 @@ mod tests {
             data: HashMap::from([("delegator".to_string(), value)]),
         };
         assert!(parse_reward_map("getDelegatorRewards", &expr).is_err());
-    }
-
-    fn sample_deploy_data() -> DeployData {
-        DeployData {
-            term: "new x in { x!(1) }".to_string(),
-            time_stamp: 1,
-            phlo_price: 1,
-            phlo_limit: 1000,
-            valid_after_block_number: 0,
-            shard_id: "root".to_string(),
-            expiration_timestamp: None,
-            parameters: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn test_to_signed_deploy_accepts_a_correctly_signed_request() {
-        use crypto::rust::signatures::secp256k1::Secp256k1;
-
-        let (sk, _pk) = Secp256k1.new_key_pair();
-        let signed = Signed::create(sample_deploy_data(), Box::new(Secp256k1), sk).unwrap();
-
-        let request = DeployRequest {
-            data: signed.data.clone(),
-            deployer: hex::encode(&signed.pk.bytes),
-            signature: hex::encode(&signed.sig),
-            sig_algorithm: "secp256k1".to_string(),
-        };
-
-        let result = to_signed_deploy(&request).unwrap();
-        assert_eq!(result.sig, signed.sig);
-        assert_eq!(result.pk.bytes, signed.pk.bytes);
-    }
-
-    #[test]
-    fn deploy_parameters_survive_http_requests_and_reject_tampering() {
-        use crypto::rust::signatures::secp256k1::Secp256k1;
-        use models::rust::deploy_parameters::{DeployParameter, RholangValue};
-
-        let (sk, _) = Secp256k1.new_key_pair();
-        let mut data = sample_deploy_data();
-        data.parameters = vec![DeployParameter {
-            name: "input".into(),
-            value: RholangValue::List(vec![RholangValue::Int(-42), RholangValue::Nil]),
-        }];
-        let signed = Signed::create(data, Box::new(Secp256k1), sk).unwrap();
-        let request = DeployRequest {
-            data: signed.data.clone(),
-            deployer: hex::encode(&signed.pk.bytes),
-            signature: hex::encode(&signed.sig),
-            sig_algorithm: "secp256k1".into(),
-        };
-        let json = serde_json::to_string(&request).unwrap();
-        let mut restored: DeployRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(to_signed_deploy(&restored).unwrap(), signed);
-        restored.data.parameters[0].value = RholangValue::Nil;
-        assert!(to_signed_deploy(&restored).is_err());
-        restored.data.parameters[0].name = "invalid:name".into();
-        assert!(to_signed_deploy(&restored)
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid deploy parameters"));
-        assert!(
-            serde_json::from_str::<DeployRequest>(&serde_json::to_string(&restored).unwrap())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_to_signed_deploy_error_paths() {
-        let base = DeployRequest {
-            data: sample_deploy_data(),
-            deployer: "zz".to_string(),
-            signature: "00".to_string(),
-            sig_algorithm: "secp256k1".to_string(),
-        };
-        assert!(to_signed_deploy(&base)
-            .unwrap_err()
-            .to_string()
-            .contains("Public key is not valid base16"));
-
-        let bad_sig_hex = DeployRequest {
-            deployer: "00".to_string(),
-            signature: "zz".to_string(),
-            ..base.clone()
-        };
-        assert!(to_signed_deploy(&bad_sig_hex)
-            .unwrap_err()
-            .to_string()
-            .contains("Signature is not valid base16"));
-
-        let unsupported_alg = DeployRequest {
-            deployer: "00".to_string(),
-            signature: "00".to_string(),
-            sig_algorithm: "rot13".to_string(),
-            ..base.clone()
-        };
-        assert!(to_signed_deploy(&unsupported_alg)
-            .unwrap_err()
-            .to_string()
-            .contains("Signature algorithm not supported"));
-
-        let (_sk, pk) = crypto::rust::signatures::secp256k1::Secp256k1.new_key_pair();
-        let wrong_sig = DeployRequest {
-            deployer: hex::encode(&pk.bytes),
-            signature: "0011".to_string(),
-            ..base
-        };
-        assert!(to_signed_deploy(&wrong_sig).is_err());
     }
 
     #[test]

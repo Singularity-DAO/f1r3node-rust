@@ -397,7 +397,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                       @PoS!("delegate", delegatorDeployerId, targetValidator, delegationAmt, *delegateCh) |
                       for (@(true, _) <- delegateCh) {
                         @PoS!("chargeDeploy", payerDeployerId, chargeAmt, sysAuthToken, *chargeCh) |
-                        @PoS!("refundDeploy", 0, sysAuthToken, *refundCh) |
+                        @PoS!("refundDeploy", 0n, sysAuthToken, *refundCh) |
                         for (@(true, _) <- chargeCh &
                              @(true, _) <- refundCh) {
                           for (@epochLength <- epochCh) {
@@ -507,7 +507,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                                           (((delegationAmt, epochLength * ((pendingWithdrawers.get(validatorPubKey) + epochLength - 1) / epochLength)), "==", pendingUndelegations.getOrElse(delegatorPubKey, {}).get(validatorPubKey)), "prior pending and active delegation retain the validator payout horizon"),
                                           ((validatorBond, "==", effectiveBonds.get(validatorPubKey)), "pending undelegation no longer contributes to effective stake"),
                                           ((false, "==", finalPendingWithdrawers.contains(validatorPubKey)), "slash clears pending withdrawer state"),
-                                          ((0n, "==", finalBonds.get(validatorPubKey)), "slash retains a zero bond for the withdrawn validator"),
+                                          ((false, "==", finalBonds.contains(validatorPubKey)), "slash removes withdrawn validator bond entry"),
                                           ((false, "==", finalPendingUndelegations.getOrElse(delegatorPubKey, {}).contains(validatorPubKey)), "slash removes pending undelegation created by withdraw")
                                         ],
                                         *ackCh
@@ -620,7 +620,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                      @initialBonds            <- initialBondsCh &
                      @epochLength             <- epochCh &
                      @quarantineLength        <- quarantineCh) {
-                  match (100n, 100, 0, 1) {
+                  match (100n, 100n, 0n, 1) {
                     (bondAmt, chargeAmt, refundAmt, blockNumber) => {
                       @PoS!("bond", validatorDeployerId, bondAmt, *bondCh) |
                       for (@(true, _) <- bondCh) {
@@ -782,7 +782,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
             in {
               prepareUser!("4444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444", *setupCh) |
               for (@validatorPubKey, _, _, @validatorDeployerId <- setupCh) {
-                match (100n, 100, 0) {
+                match (100n, 100n, 0n) {
                   (validatorBond, userCharge, userRefund) => {
                     @PoS!("bond", validatorDeployerId, validatorBond, *setupCh) |
                     for (@(true, _) <- setupCh) {
@@ -880,7 +880,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
             in {
               prepareUser!("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", *prepareUserAck) |
               for (@validatorPubKey, _, _, @validatorDeployerId <- prepareUserAck) {
-                match (100n, 100, 50) {
+                match (100n, 100n, 50n) {
                   (validatorBond, userCharge, userRefund) => {
                     @PoS!("bond", validatorDeployerId, validatorBond, *bondAck) |
                     for (@(true, _) <- bondAck) {
@@ -1059,8 +1059,8 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                 for (@(true, _) <- setupCh) {
                   prepareUser!("0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", *setupCh) |
                   for (@user1PubKey, _, @user1Vault, @user1DeployerId <- setupCh) {
-                    @PoS!("chargeDeploy", user1DeployerId, 100, sysAuthToken, *chargeCh) |
-                    @PoS!("refundDeploy", 10, sysAuthToken, *refundCh) |
+                    @PoS!("chargeDeploy", user1DeployerId, 100n, sysAuthToken, *chargeCh) |
+                    @PoS!("refundDeploy", 10n, sysAuthToken, *refundCh) |
                     for (@(true, _) <- chargeCh &
                          @(true, _) <- refundCh) {
                       closeBlock!(*closeBlockCh) |
@@ -1161,7 +1161,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                 slashedValidatorCh, initialCoopBalanceCh, finalCoopBalanceCh,
                 slashCh,
                 initialPosBalanceCh, finalPosBalanceCh,
-                finalRewardsCh, slashedDeployerIdCh, rebondCh, withdrawCh,
+                finalRewardsCh,
                 initialBondsCh, finalBondsCh, finalEffectiveBondsCh
             in {
               makeDeployerId!("deployerId", "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc".hexToBytes(), *slasherDeployerIdCh) |
@@ -1182,11 +1182,6 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                     for (@slashResult <- slashCh) {
                       match slashResult {
                         (true, _) => {
-                          makeDeployerId!("deployerId", slashedValidator, *slashedDeployerIdCh) |
-                          for (@slashedDeployerId <- slashedDeployerIdCh) {
-                            @PoS!("bond", slashedDeployerId, 100n, *rebondCh) |
-                            @PoS!("withdraw", slashedDeployerId, *withdrawCh)
-                          } |
                           @PoS!("getBonds", *finalBondsCh) |
                           @PoS!("getEffectiveBonds", *finalEffectiveBondsCh) |
                           getPosBalance!(*finalPosBalanceCh) |
@@ -1196,15 +1191,11 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                                @finalBonds       <- finalBondsCh &
                                @finalEffectiveBonds <- finalEffectiveBondsCh &
                                @finalRewards     <- finalRewardsCh &
-                               @finalCoopBalance <- finalCoopBalanceCh &
-                               @rebondResult <- rebondCh &
-                               @withdrawResult <- withdrawCh) {
+                               @finalCoopBalance <- finalCoopBalanceCh) {
                             rhoSpec!("assertMany",
                               [
-                                ((finalBonds, "==", initialBonds.set(slashedValidator, 0n)), "Slashed validator retains a zero bond"),
-                                ((0n, "==", finalEffectiveBonds.get(slashedValidator)), "Slashed validator retains zero effective stake for bootstrap"),
-                                (((false, "Public key is already bonded."), "==", rebondResult), "Slashed validator cannot rebond"),
-                                (((false, "User is not bonded"), "==", withdrawResult), "Slashed validator cannot remove its zero bond through withdrawal"),
+                                ((finalBonds, "==", initialBonds.delete(slashedValidator)), "Slashed validator's bond entry is removed"),
+                                ((false, "==", finalEffectiveBonds.contains(slashedValidator)), "Slashed validator is excluded from effective bonds"),
                                 ((0n, "==", finalRewards.getOrElse(slashedValidator, 0n)), "Slashed validator's rewards are reduced to 0"),
                                 ((finalPosBalance, "==", initialPosBalance - initialBonds.getOrElse(slashedValidator, 0n).toBigInt()), "Slashed validator's funds are transferred out of the PoS vault"),
                                 ((finalCoopBalance, "==", initialCoopBalance + initialBonds.getOrElse(slashedValidator, 0n).toBigInt()), "Slashed validator's funds are transferred to the Coop vault")
@@ -1568,7 +1559,7 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                 @PoS!("getEpochLength", *epochCh) |
                 for (@activeValidators <- activeValidatorsCh &
                      @epochLength <- epochCh) {
-                  match (activeValidators.toList().nth(0), activeValidators.toList().nth(1), 100n, 100n, 1000, 0) {
+                  match (activeValidators.toList().nth(0), activeValidators.toList().nth(1), 100n, 100n, 1000n, 0n) {
                     (targetValidator1, targetValidator2, delegation1Amt, delegation2Amt, chargeAmt, refundAmt) => {
                       @PoS!("delegate", delegatorDeployerId, targetValidator1, delegation1Amt, *delegate1Ch) |
                       for (@(true, _) <- delegate1Ch) {
@@ -1718,8 +1709,8 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                      @epochLength <- epochCh) {
                   match activeValidators.toList().nth(0) {
                     targetValidator => {
-                      @PoS!("chargeDeploy", slasherDeployerId, 1000, sysAuthToken, *chargeCh) |
-                      @PoS!("refundDeploy", 0, sysAuthToken, *refundCh) |
+                      @PoS!("chargeDeploy", slasherDeployerId, 1000n, sysAuthToken, *chargeCh) |
+                      @PoS!("refundDeploy", 0n, sysAuthToken, *refundCh) |
                       for (@(true, _) <- chargeCh &
                            @(true, _) <- refundCh) {
                         computeHash!(targetValidator, *hashCh) |
@@ -1752,9 +1743,9 @@ match "047b43d6548b72813b89ac1b9f9ca67624a8b372feedd71d4e2da036384a3e1236812227e
                                            @repeatRewards <- repeatRewardsCh) {
                                         rhoSpec!("assertMany",
                                           [
-                                            ((0n, "==", bonds.get(targetValidator)), "slashed validator retains a zero bond after epoch close"),
-                                            ((0n, "==", effectiveBonds.get(targetValidator)), "slashed validator retains zero effective stake after epoch close"),
-                                            ((true, "==", finalActiveValidators.contains(targetValidator)), "epoch selection preserves the dev zero-weight committee entry"),
+                                            ((false, "==", bonds.contains(targetValidator)), "slashed validator stays absent after epoch close"),
+                                            ((false, "==", effectiveBonds.contains(targetValidator)), "slashed validator has no effective stake after epoch close"),
+                                            ((false, "==", finalActiveValidators.contains(targetValidator)), "slashed validator leaves the committee"),
                                             ((finalActiveValidators, "==", repeatActiveValidators), "repeat slash preserves committee entries"),
                                             ((bonds, "==", repeatBonds), "repeat slash preserves self bonds"),
                                             ((effectiveBonds, "==", repeatEffectiveBonds), "repeat slash preserves effective bonds"),

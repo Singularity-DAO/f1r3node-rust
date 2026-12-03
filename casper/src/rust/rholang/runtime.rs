@@ -41,7 +41,7 @@ use rholang::rust::interpreter::errors::InterpreterError;
 use rholang::rust::interpreter::interpreter::EvaluateResult;
 use rholang::rust::interpreter::merging::rholang_merging_logic::RholangMergingLogic;
 use rholang::rust::interpreter::rho_runtime::{bootstrap_registry, RhoRuntime, RhoRuntimeImpl};
-use rholang::rust::interpreter::rho_type::RhoNumber;
+use rholang::rust::interpreter::rho_type::{bytes_to_bigint, RhoNumber};
 use rholang::rust::interpreter::system_processes::{
     BlockData, DeployData as SystemProcessDeployData,
 };
@@ -52,6 +52,7 @@ use rspace_plus_plus::rspace::history::instances::radix_history::RadixHistory;
 use rspace_plus_plus::rspace::history::Either;
 use rspace_plus_plus::rspace::internal::Datum;
 use rspace_plus_plus::rspace::merger::merging_logic::{MergeType, NumberChannelsEndVal};
+use shared::rust::token_amount::TokenAmount;
 
 use crate::rust::errors::CasperError;
 use crate::rust::metrics_constants::{
@@ -83,6 +84,17 @@ static EXPLORATORY_KEY_PAIR: OnceLock<(PrivateKey, PublicKey)> = OnceLock::new()
 
 fn exploratory_key_pair() -> &'static (PrivateKey, PublicKey) {
     EXPLORATORY_KEY_PAIR.get_or_init(|| Secp256k1.new_key_pair())
+}
+
+/// The parameters validity rules fork on, as genesis baked them into PoS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusParameters {
+    pub max_parent_depth: i32,
+    pub deploy_lifespan: i64,
+    pub min_phlo_price: TokenAmount,
+    pub epoch_length: i32,
+    pub quarantine_length: i32,
+    pub max_phlo_limit: i64,
 }
 
 pub struct RuntimeOps {
@@ -440,9 +452,9 @@ impl RuntimeOps {
         if let Some(rss_kb) = crate::rust::util::rholang::mem_profiler::read_vm_rss_kb() {
             tracing::debug!(target: "f1r3fly.casper.mem_profile", step = "start", rss_kb);
         }
-        let charge_amount = deploy
+        deploy
             .data
-            .total_phlo_charge()
+            .validate_amounts()
             .map_err(CasperError::RuntimeError)?;
         let mut eval_collector_state = EvalCollector::new();
 
@@ -459,7 +471,7 @@ impl RuntimeOps {
             tracing::debug!(
                 "PreCharging {} for {}",
                 deploy_pk_hex.as_str(),
-                charge_amount
+                deploy.data.total_phlo_charge()
             );
             if let Some(rss_kb) = crate::rust::util::rholang::mem_profiler::read_vm_rss_kb() {
                 tracing::debug!(target: "f1r3fly.casper.mem_profile", step = "before_precharge_internal", rss_kb);
@@ -467,7 +479,7 @@ impl RuntimeOps {
             let precharge_start = Instant::now();
             let (event_log, result, mergeable_channels) = self
                 .play_system_deploy_internal(&mut PreChargeDeploy {
-                    charge_amount,
+                    charge_amount: deploy.data.total_phlo_charge(),
                     pk: deploy.pk.clone(),
                     rand: pre_charge_rand,
                 })
@@ -501,15 +513,15 @@ impl RuntimeOps {
                         metrics::histogram!(BLOCK_PLAY_DEPLOY_EVALUATE_TIME_METRIC, "source" => CASPER_METRICS_SOURCE)
                             .record(evaluate_start.elapsed().as_secs_f64());
                         let deploy_log = mem::take(&mut pd.deploy_log);
+                        let user_log_start = eval_collector_state.event_log.len();
                         eval_collector_state.add(deploy_log, mc);
+                        pd.user_log = user_log_start..eval_collector_state.event_log.len();
                         pd
                     }
                 };
                 if let Some(rss_kb) = crate::rust::util::rholang::mem_profiler::read_vm_rss_kb() {
                     tracing::debug!(target: "f1r3fly.casper.mem_profile", step = "after_user_deploy", rss_kb);
                 }
-
-                let refund_amount = pd.refund_amount().map_err(CasperError::RuntimeError)?;
 
                 // Evaluates Refund system deploy
                 let refund_result = {
@@ -518,12 +530,12 @@ impl RuntimeOps {
                     tracing::debug!(
                         "Refunding {} with {}",
                         deploy_pk_hex.as_str(),
-                        refund_amount
+                        pd.refund_amount()
                     );
                     let refund_start = Instant::now();
                     let (event_log, result, mergeable_channels) = self
                         .play_system_deploy_internal(&mut RefundDeploy {
-                            refund_amount,
+                            refund_amount: pd.refund_amount(),
                             rand: refund_rand,
                         })
                         .await?;
@@ -559,6 +571,7 @@ impl RuntimeOps {
                     Either::Left(error) => {
                         // If Pre-charge succeeds and Refund fails, it's a platform error.
                         // Include deploy identifiers so operators can quickly isolate toxic deploys.
+                        let refund_amount = pd.refund_amount();
                         let failure_context = format!(
                             "{}, deploy_sig={}, deployer_pk={}, refund_amount={}",
                             error.error_message,
@@ -646,6 +659,7 @@ impl RuntimeOps {
         let deploy_result = ProcessedDeploy {
             deploy,
             cost: Cost::to_proto(eval_result.cost),
+            user_log: 0..deploy_log.len(),
             deploy_log: deploy_log
                 .into_iter()
                 .map(|event| event_converter::to_casper_event(event))
@@ -881,20 +895,15 @@ impl RuntimeOps {
             Either::Right(system_deploy_result) => {
                 let mcl = self.get_number_channels_data(&mergeable_channels).await?;
                 if let Some(SlashDeploy {
-                    invalid_block_hash,
+                    evidence,
                     pk,
-                    target_activation_epoch,
                     initial_rand: _,
                 }) = system_deploy.as_any().downcast_ref::<SlashDeploy>()
                 {
                     Ok(SystemDeployResult::play_succeeded(
                         final_state_hash,
                         event_log,
-                        SystemDeployData::create_slash(
-                            invalid_block_hash.clone(),
-                            pk.clone(),
-                            *target_activation_epoch,
-                        ),
+                        SystemDeployData::create_slash(evidence.clone(), pk.clone()),
                         mcl,
                         system_deploy_result,
                     ))
@@ -1060,7 +1069,7 @@ impl RuntimeOps {
             let data = DeployData {
                 term,
                 time_stamp: 0,
-                phlo_price: 1,
+                phlo_price: (1).into(),
                 phlo_limit,
                 valid_after_block_number: 0,
                 shard_id: String::new(),
@@ -1077,7 +1086,7 @@ impl RuntimeOps {
             )?;
 
             // Create return channel as first private name created in deploy term
-            let mut rand = Tools::unforgeable_name_rng(&deploy.pk, deploy.data.time_stamp);
+            let mut rand = Tools::deploy_name_rng(&deploy);
             let return_name = Par::default().with_unforgeables(vec![GUnforgeable {
                 unf_instance: Some(UnfInstance::GPrivateBody(GPrivate {
                     id: rand.next().into_iter().map(|b| b as u8).collect(),
@@ -1241,7 +1250,7 @@ impl RuntimeOps {
         deploy: &Signed<DeployData>,
     ) -> Result<Vec<Par>, CasperError> {
         // Create return channel as first unforgeable name created in deploy term
-        let mut rand = Tools::unforgeable_name_rng(&deploy.pk, deploy.data.time_stamp);
+        let mut rand = Tools::deploy_name_rng(deploy);
         let return_name = Par::default().with_unforgeables(vec![GUnforgeable {
             unf_instance: Some(UnfInstance::GPrivateBody(GPrivate {
                 id: rand.next().into_iter().map(|b| b as u8).collect(),
@@ -1298,7 +1307,7 @@ impl RuntimeOps {
                 Cost::create(deploy.data.phlo_limit, "Evaluate deploy".to_string()),
                 normalizer_env_from_deploy(deploy)
                     .map_err(|error| CasperError::RuntimeError(error.to_string()))?,
-                Tools::unforgeable_name_rng(&deploy.pk, deploy.data.time_stamp),
+                Tools::deploy_name_rng(deploy),
             )
             .await;
 
@@ -1451,7 +1460,7 @@ impl RuntimeOps {
 
         if bonds_pars.is_empty() {
             tracing::warn!(
-                "No result from getBonds query for state {}; treating as empty bonds",
+                "No result from getEffectiveBonds query for state {}; treating as empty bonds",
                 PrettyPrinter::build_string_bytes(hash)
             );
             return Ok(Vec::new());
@@ -1466,6 +1475,40 @@ impl RuntimeOps {
         }
 
         Self::to_bond_vec(bonds_pars[0].to_owned())
+    }
+
+    pub async fn pending_delegation_totals(&mut self, hash: &StateHash) -> Result<Vec<Bond>, CasperError> {
+        static QUERY: OnceLock<Par> = OnceLock::new();
+        let query = QUERY.get_or_init(|| Compiler::source_to_adt(r#"
+            new ret, rl(`rho:registry:lookup`), pos in {
+                rl!(`rho:system:pos`, *pos) |
+                for (@(_, PoS) <- pos) { @PoS!("getPendingDelegationTotals", *ret) }
+            }
+        "#).expect("pending delegation query must compile"));
+        let values = self.play_exploratory_par_strict(query.clone(), hash).await?;
+        match values.as_slice() {
+            [map] => Self::to_bond_vec(map.clone()),
+            _ => Err(CasperError::RuntimeError("missing pending delegation totals".into())),
+        }
+    }
+
+    /// The stake each withdrawn validator still holds in quarantine at
+    /// `hash`, until it is paid out.
+    pub async fn compute_quarantined(
+        &mut self,
+        hash: &StateHash,
+    ) -> Result<Vec<Bond>, CasperError> {
+        let pars = self
+            .play_exploratory_par(Self::withdrawers_query_par().clone(), hash)
+            .await?;
+        match pars.as_slice() {
+            [withdrawers] => Self::to_quarantined_vec(withdrawers.clone()),
+            _ => Err(CasperError::RuntimeError(format!(
+                "Incorrect number of results from query of withdrawers in state {}: {}",
+                PrettyPrinter::build_string_bytes(hash),
+                pars.len()
+            ))),
+        }
     }
 
     fn activate_validator_query_source() -> String {
@@ -1568,20 +1611,26 @@ impl RuntimeOps {
         })
     }
 
-    /// The on-chain consensus parameters `(max-parent-depth, deploy-lifespan,
-    /// min-phlo-price)` baked into the PoS contract at `start_hash`. Returns
-    /// `None` when the contract does not expose the getter (a chain whose
-    /// genesis predates the parameters).
+    /// The on-chain consensus parameters baked into the PoS contract at
+    /// `start_hash`. Returns `None` when the contract does not expose the
+    /// getter (a chain whose genesis predates the parameters).
     pub async fn get_consensus_parameters(
         &mut self,
         start_hash: &StateHash,
-    ) -> Result<Option<(i32, i64, i64)>, CasperError> {
+    ) -> Result<Option<ConsensusParameters>, CasperError> {
         // STRICT query — same rationale as the protocol-FTT read: a runtime
         // failure must fail startup, never degrade into the local-config arm.
         let pars = self
             .play_exploratory_par_strict(Self::consensus_parameters_query_par().clone(), start_hash)
             .await?;
 
+        Self::parse_consensus_parameters(&pars, start_hash)
+    }
+
+    fn parse_consensus_parameters(
+        pars: &[Par],
+        start_hash: &StateHash,
+    ) -> Result<Option<ConsensusParameters>, CasperError> {
         if pars.is_empty() {
             tracing::warn!(
                 "No result from getConsensusParameters query for state {}; \
@@ -1605,18 +1654,41 @@ impl RuntimeOps {
                 detail
             ))
         };
+        fn single_expr(par: &Par) -> Option<&ExprInstance> {
+            if par.exprs.len() != 1
+                || !par.sends.is_empty()
+                || !par.receives.is_empty()
+                || !par.news.is_empty()
+                || !par.matches.is_empty()
+                || !par.unforgeables.is_empty()
+                || !par.bundles.is_empty()
+                || !par.connectives.is_empty()
+                || !par.conditionals.is_empty()
+            {
+                return None;
+            }
+            par.exprs[0].expr_instance.as_ref()
+        }
         let int_at = |tuple: &models::rhoapi::ETuple, i: usize| -> Option<i64> {
-            match tuple.ps.get(i)?.exprs.first()?.expr_instance.as_ref()? {
+            match single_expr(tuple.ps.get(i)?)? {
                 ExprInstance::GInt(v) => Some(*v),
                 _ => None,
             }
         };
 
-        match pars[0].exprs.first().and_then(|e| e.expr_instance.as_ref()) {
-            Some(ExprInstance::ETupleBody(tuple)) if tuple.ps.len() == 3 => {
+        match single_expr(&pars[0]) {
+            Some(ExprInstance::ETupleBody(tuple)) if tuple.ps.len() == 6 => {
                 let mpd = int_at(tuple, 0).ok_or_else(|| bad("non-integer maxParentDepth"))?;
                 let lifespan = int_at(tuple, 1).ok_or_else(|| bad("non-integer deployLifespan"))?;
-                let min_phlo = int_at(tuple, 2).ok_or_else(|| bad("non-integer minPhloPrice"))?;
+                let min_phlo = match single_expr(&tuple.ps[2]) {
+                    Some(ExprInstance::GBigInt(bytes)) => TokenAmount::new(bytes_to_bigint(bytes))
+                        .map_err(|error| bad(&format!("minPhloPrice: {error}")))?,
+                    _ => return Err(bad("non-BigInt minPhloPrice")),
+                };
+                let epoch_length =
+                    int_at(tuple, 3).ok_or_else(|| bad("non-integer epochLength"))?;
+                let max_phlo_limit =
+                    int_at(tuple, 4).ok_or_else(|| bad("non-integer maxPhloLimit"))?;
                 // RANGE GATES at the single read choke point. The parent-spread
                 // rule takes mpd as i32 (i32::MAX = depth check disabled); a
                 // window of zero or less inverts the expiry and repeat rules;
@@ -1633,14 +1705,35 @@ impl RuntimeOps {
                         "deployLifespan out of range [1, i32::MAX]: {lifespan}"
                     )));
                 }
-                if min_phlo < 0 {
+                // Epochs divide block numbers; zero or less has no epoch.
+                if !(1..=i32::MAX as i64).contains(&epoch_length) {
                     return Err(bad(&format!(
-                        "minPhloPrice out of range [0, i64::MAX]: {min_phlo}"
+                        "epochLength out of range [1, i32::MAX]: {epoch_length}"
                     )));
                 }
-                Ok(Some((mpd as i32, lifespan, min_phlo)))
+                // A cap of zero or less admits no deploy at all.
+                if max_phlo_limit < 1 {
+                    return Err(bad(&format!(
+                        "maxPhloLimit out of range [1, i64::MAX]: {max_phlo_limit}"
+                    )));
+                }
+                let quarantine =
+                    int_at(tuple, 5).ok_or_else(|| bad("non-integer quarantineLength"))?;
+                let quarantine_length = i32::try_from(quarantine).map_err(|_| {
+                    bad(&format!(
+                        "quarantineLength out of range [i32::MIN, i32::MAX]: {quarantine}"
+                    ))
+                })?;
+                Ok(Some(ConsensusParameters {
+                    max_parent_depth: mpd as i32,
+                    deploy_lifespan: lifespan,
+                    min_phlo_price: min_phlo,
+                    epoch_length: epoch_length as i32,
+                    quarantine_length,
+                    max_phlo_limit,
+                }))
             }
-            other => Err(bad(&format!("expected a 3-tuple, got {other:?}"))),
+            other => Err(bad(&format!("expected a 6-tuple, got {other:?}"))),
         }
     }
 
@@ -1690,6 +1783,68 @@ impl RuntimeOps {
             Compiler::source_to_adt(&Self::bonds_query_source())
                 .expect("Failed to compile bonds query source")
         })
+    }
+
+    fn withdrawers_query_par() -> &'static Par {
+        static QUERY: OnceLock<Par> = OnceLock::new();
+        QUERY.get_or_init(|| {
+            Compiler::source_to_adt(
+                r#"
+                new return, rl(`rho:registry:lookup`), poSCh in {
+                  rl!(`rho:system:pos`, *poSCh) |
+                  for(@(_, PoS) <- poSCh) {
+                    @PoS!("getWithdrawers", *return)
+                  }
+                }
+                "#,
+            )
+            .expect("Failed to compile withdrawers query source")
+        })
+    }
+
+    /// Reads PoS `withdrawers`, `Map[Validator, (stake, quarantine end)]`.
+    fn to_quarantined_vec(withdrawers: Par) -> Result<Vec<Bond>, CasperError> {
+        let malformed =
+            |what: &str| CasperError::RuntimeError(format!("malformed withdrawers map: {what}"));
+        let map = match withdrawers.exprs.as_slice() {
+            [] => return Ok(Vec::new()),
+            [expr] => match expr.expr_instance.as_ref() {
+                Some(ExprInstance::EMapBody(map)) => {
+                    ParMapTypeMapper::emap_to_par_map(map.clone()).ps
+                }
+                _ => return Err(malformed("not a map")),
+            },
+            _ => return Err(malformed("more than one expression")),
+        };
+        map.map_iter(|(validator, entry)| {
+            let validator = match validator.exprs.as_slice() {
+                [expr] => match expr.expr_instance.as_ref() {
+                    Some(ExprInstance::GByteArray(bytes)) => bytes.clone().into(),
+                    _ => return Err(malformed("a validator is not a byte array")),
+                },
+                _ => return Err(malformed("a validator is not a single expression")),
+            };
+            let stake = match entry.exprs.as_slice() {
+                [expr] => match expr.expr_instance.as_ref() {
+                    Some(ExprInstance::ETupleBody(tuple)) => {
+                        match tuple.ps.first().map(|p| p.exprs.as_slice()) {
+                            Some([stake]) => match stake.expr_instance.as_ref() {
+                                Some(ExprInstance::GBigInt(bytes)) => {
+                                    TokenAmount::new(bytes_to_bigint(bytes))
+                                        .map_err(|error| malformed(&error))?
+                                }
+                                _ => return Err(malformed("a stake is not a BigInt")),
+                            },
+                            _ => return Err(malformed("an entry has no stake")),
+                        }
+                    }
+                    _ => return Err(malformed("an entry is not a tuple")),
+                },
+                _ => return Err(malformed("an entry is not a single expression")),
+            };
+            Ok(Bond { validator, stake })
+        })
+        .collect()
     }
 
     fn to_validator_vec(validators_par: Par) -> Result<Vec<Validator>, CasperError> {
@@ -1747,20 +1902,13 @@ impl RuntimeOps {
                 }?;
 
                 let stake_amount = match bond.exprs[0].expr_instance.as_ref().unwrap() {
-                    ExprInstance::GInt(g_int) => Ok(num_bigint::BigInt::from(*g_int)),
-                    ExprInstance::GBigInt(bytes) => {
-                        Ok(num_bigint::BigInt::from_signed_bytes_be(bytes))
-                    }
+                    ExprInstance::GBigInt(bytes) => TokenAmount::new(bytes_to_bigint(bytes))
+                        .map_err(|error| CasperError::RuntimeError(format!("stake: {error}"))),
                     _ => Err(CasperError::RuntimeError(
-                        "Expected an integer in stake data".to_string(),
+                        "Expected BigInt in stake data".to_string(),
                     )),
                 }?;
 
-                if stake_amount < num_bigint::BigInt::from(0) {
-                    return Err(CasperError::RuntimeError(
-                        "Negative stake in bonds map".to_string(),
-                    ));
-                }
                 Ok(Bond {
                     validator: validator_name,
                     stake: stake_amount,
@@ -1774,6 +1922,137 @@ impl RuntimeOps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_quarantine(quarantine: Par) -> Par {
+        let mut par = Compiler::source_to_adt("(21, 70, 3n, 9, 7000000, 23)").unwrap();
+        let Some(ExprInstance::ETupleBody(tuple)) = par.exprs[0].expr_instance.as_mut() else {
+            panic!("expected tuple");
+        };
+        tuple.ps[5] = quarantine;
+        par
+    }
+
+    #[test]
+    fn consensus_parameters_rejects_malformed_tuple_and_preserves_legacy_absence() {
+        let hash = StateHash::from(vec![0; 32]);
+        assert!(RuntimeOps::parse_consensus_parameters(&[], &hash)
+            .unwrap()
+            .is_none());
+        let valid = with_quarantine(models::rust::utils::new_gint_par(23, Vec::new(), false));
+        let mut compound = valid.clone();
+        compound.exprs.extend(valid.exprs.clone());
+        for pars in [
+            vec![valid.clone(), valid.clone()],
+            vec![Compiler::source_to_adt("(21, 70, 3n, 9, 7000000)").unwrap()],
+            vec![Compiler::source_to_adt("(21, 70, 3n, 9, 7000000, 23, 1)").unwrap()],
+            vec![Par::default()],
+            vec![compound],
+            vec![Par {
+                sends: vec![Default::default()],
+                ..valid
+            }],
+        ] {
+            assert!(RuntimeOps::parse_consensus_parameters(&pars, &hash).is_err());
+        }
+    }
+
+    #[test]
+    fn quarantine_length_preserves_the_existing_integer_domain() {
+        let hash = StateHash::from(vec![0; 32]);
+        for value in [i32::MIN, -1, 0, 23, i32::MAX] {
+            let par = models::rust::utils::new_gint_par(i64::from(value), Vec::new(), false);
+            assert_eq!(
+                RuntimeOps::parse_consensus_parameters(&[with_quarantine(par)], &hash)
+                    .unwrap()
+                    .unwrap()
+                    .quarantine_length,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_length_rejects_integer_overflow() {
+        let hash = StateHash::from(vec![0; 32]);
+        for value in [
+            i64::MIN,
+            i64::from(i32::MIN) - 1,
+            i64::from(i32::MAX) + 1,
+            i64::MAX,
+        ] {
+            let par = models::rust::utils::new_gint_par(value, Vec::new(), false);
+            assert!(
+                RuntimeOps::parse_consensus_parameters(&[with_quarantine(par)], &hash).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_length_rejects_malformed_fields() {
+        let hash = StateHash::from(vec![0; 32]);
+        let integer = models::rust::utils::new_gint_par(23, Vec::new(), false);
+        let mut compound = integer.clone();
+        compound.exprs.extend(integer.exprs.clone());
+        for pars in [
+            vec![Par::default()],
+            vec![models::rust::utils::new_gstring_par(
+                "23".into(),
+                Vec::new(),
+                false,
+            )],
+            vec![compound],
+        ] {
+            assert!(RuntimeOps::parse_consensus_parameters(
+                &[with_quarantine(pars[0].clone())],
+                &hash
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn quarantine_length_rejects_integer_with_parallel_terms() {
+        let hash = StateHash::from(vec![0; 32]);
+        let integer = models::rust::utils::new_gint_par(23, Vec::new(), false);
+        for par in [
+            Par {
+                sends: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                receives: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                news: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                matches: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                unforgeables: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                bundles: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                connectives: vec![Default::default()],
+                ..integer.clone()
+            },
+            Par {
+                conditionals: vec![Default::default()],
+                ..integer
+            },
+        ] {
+            assert!(
+                RuntimeOps::parse_consensus_parameters(&[with_quarantine(par)], &hash).is_err()
+            );
+        }
+    }
 
     #[test]
     fn fold_bitmask_or_empty_returns_none() {

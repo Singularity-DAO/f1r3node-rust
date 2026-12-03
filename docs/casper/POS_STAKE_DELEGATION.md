@@ -348,10 +348,8 @@ read the recorded `unlockBlock` before completing a withdrawal.
 - removes pending undelegation claims tied to the slashed validator
 - removes pending/quarantined withdrawal records tied to the slashed validator
 - removes delegator reward buckets attributed to the slashed validator while preserving rewards from other validators
-- retains `allBonds[validatorPk] = 0n` and zero effective stake for bootstrap, removes the validator from the active set, and clears rewards
-- rejects rebonding and withdrawal requests from that zero-stake validator key
-
-Epoch selection retains the `dev` behavior: zero-stake entries can return to the committee with zero voting weight. Repeated slashes leave these entries unchanged.
+- removes the validator from the active set and clears its rewards
+- deletes the bond key, so the validator can submit a fresh bond
 
 ## Mechanism Invariants
 

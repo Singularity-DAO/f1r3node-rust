@@ -14,9 +14,9 @@ use models::rust::casper::protocol::casper_message::{
     ApprovedBlock, ApprovedBlockCandidate, BlockApproval, BlockMessage, UnapprovedBlock,
 };
 use models::rust::casper::protocol::packet_type_tag::ToPacket;
-use num_bigint::BigInt;
 use prost::{bytes, Message};
 use shared::rust::shared::f1r3fly_events::{F1r3flyEvent, F1r3flyEvents};
+use shared::rust::token_amount::TokenAmount;
 use tokio::time::sleep;
 
 use crate::rust::errors::CasperError;
@@ -90,15 +90,16 @@ impl ApproveBlockProtocolFactory {
         bonds_path: String,
         autogen_shard_size: u32,
         vaults_path: String,
-        minimum_bond: BigInt,
-        maximum_bond: BigInt,
+        minimum_bond: TokenAmount,
+        maximum_bond: TokenAmount,
         epoch_length: i32,
         quarantine_length: i32,
         number_of_active_validators: u32,
         fault_tolerance_threshold_ppm: i64,
         max_parent_depth: i32,
         deploy_lifespan: i64,
-        min_phlo_price: i64,
+        min_phlo_price: TokenAmount,
+        max_phlo_limit: i64,
         shard_id: String,
         deploy_timestamp: Option<i64>,
         required_sigs: i32,
@@ -164,12 +165,13 @@ impl ApproveBlockProtocolFactory {
                 max_parent_depth,
                 deploy_lifespan,
                 min_phlo_price,
+                max_phlo_limit,
                 pos_multi_sig_public_keys,
                 pos_multi_sig_quorum,
             },
             vaults,
-            supply: i64::MAX,
-            version: crate::rust::casper::CASPER_PROTOCOL_VERSION,
+            supply: (i64::MAX as u64).into(),
+            version: 1,
             native_token_name,
             native_token_symbol,
             native_token_decimals,

@@ -1,20 +1,35 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crypto::rust::hash::blake2b512_random::Blake2b512Random;
 use crypto::rust::hash::keccak256::Keccak256;
 use models::rhoapi::Par;
-use models::rust::utils::{new_gbool_par, new_gstring_par};
+use models::rust::utils::{new_gbool_par, new_gint_par, new_gstring_par};
+use prost::Message;
 use rholang::rust::interpreter::accounting::costs::Cost;
+use rholang::rust::interpreter::contract_call::ContractCall;
 use rholang::rust::interpreter::errors::InterpreterError;
 use rholang::rust::interpreter::rho_runtime::{RhoRuntime, RhoRuntimeImpl};
 use rholang::rust::interpreter::rho_type::RhoByteArray;
-use rholang::rust::interpreter::test_utils::resources::{create_runtimes, with_runtime};
+use rholang::rust::interpreter::system_processes::BodyRefs;
+use rholang::rust::interpreter::test_utils::resources::{create_runtimes, replay_charged};
+use rspace_plus_plus::rspace::merger::merging_logic::MergeType;
 use rspace_plus_plus::rspace::shared::in_mem_store_manager::InMemoryStoreManager;
 use rspace_plus_plus::rspace::shared::key_value_store_manager::KeyValueStoreManager;
+use rspace_plus_plus::rspace::trace::event::{Event, IOEvent};
 
 fn channel(name: &str) -> Par { new_gstring_par(name.to_string(), Vec::new(), false) }
 
 async fn execute_and_replay(terms: &[&str]) -> (RhoRuntimeImpl, RhoRuntimeImpl) {
+    execute_and_replay_with_errors(terms, &vec![Vec::new(); terms.len()]).await
+}
+
+async fn execute_and_replay_with_errors(
+    terms: &[&str],
+    expected_errors: &[Vec<InterpreterError>],
+) -> (RhoRuntimeImpl, RhoRuntimeImpl) {
+    assert_eq!(terms.len(), expected_errors.len());
     let mut manager = InMemoryStoreManager::new();
     let store = manager.r_space_stores().await.unwrap();
     let (mut runtime, mut replay, _) = create_runtimes(store, false, &mut Vec::new()).await;
@@ -24,13 +39,19 @@ async fn execute_and_replay(terms: &[&str]) -> (RhoRuntimeImpl, RhoRuntimeImpl) 
             .evaluate(term, Cost::unsafe_max(), HashMap::new(), rand.clone())
             .await
             .unwrap();
-        assert!(played.errors.is_empty(), "play: {:?}", played.errors);
-        replay.rig(runtime.take_event_log().await).await.unwrap();
-        let replayed = replay
-            .evaluate(term, Cost::unsafe_max(), HashMap::new(), rand)
-            .await
-            .unwrap();
-        assert!(replayed.errors.is_empty(), "replay: {:?}", replayed.errors);
+        assert_eq!(played.errors, expected_errors[step], "play step {step}");
+        let log = runtime.take_event_log().await;
+        let replayed = replay_charged(
+            &mut replay,
+            log,
+            term,
+            Cost::unsafe_max(),
+            HashMap::new(),
+            rand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed.errors, played.errors, "replay step {step}");
         replay.check_replay_data().await.unwrap();
         replay.take_event_log().await;
         assert_eq!(played.cost, replayed.cost);
@@ -110,23 +131,240 @@ async fn system_reply_peek_restores_joined_data_without_duplicating_persistent_d
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn system_reply_peek_reports_body_errors() {
-    with_runtime("system-reply-peek-error-", |mut runtime| async move {
-        let setup = runtime
-            .evaluate_with_term(r#"for (_ <<- @"reply") { if (1) { Nil } else { Nil } }"#)
-            .await
-            .unwrap();
-        assert!(setup.errors.is_empty());
-        let result = runtime
-            .evaluate_with_term(
-                r#"new hash(`rho:crypto:keccak256Hash`) in { hash!("test".toUtf8Bytes(), "reply") }"#,
+    let (runtime, replay) = execute_and_replay_with_errors(
+        &[
+            r#"for (_ <<- @"reply") { if (1) { Nil } else { Nil } }"#,
+            r#"new hash(`rho:crypto:keccak256Hash`) in { hash!("test".toUtf8Bytes(), "reply") }"#,
+            r#"for (@value <- @"reply") { @"afterError"!(value) }"#,
+        ],
+        &[
+            vec![],
+            vec![InterpreterError::IfConditionTypeError {
+                actual_type: "Int".into(),
+            }],
+            vec![],
+        ],
+    )
+    .await;
+    for runtime in [&runtime, &replay] {
+        assert_value(
+            runtime,
+            "afterError",
+            RhoByteArray::create_par(Keccak256::hash(b"test".to_vec())),
+        )
+        .await;
+        assert!(runtime.get_data(&channel("reply")).await.is_empty());
+    }
+}
+
+async fn install_recorded_service(
+    runtime: &RhoRuntimeImpl,
+    body_ref: i64,
+    calls: Arc<AtomicUsize>,
+) {
+    let dispatcher = Arc::downgrade(&runtime.reducer.dispatcher);
+    runtime
+        .reducer
+        .dispatcher
+        ._dispatch_table
+        .write()
+        .await
+        .insert(
+            body_ref,
+            Box::new(move |args| {
+                let call = ContractCall {
+                    dispatcher: dispatcher.upgrade().unwrap(),
+                };
+                let calls = calls.clone();
+                Box::pin(async move {
+                    let (produce, replay, previous, args) = call.unapply(args).unwrap();
+                    let output = if replay {
+                        previous
+                    } else {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        vec![channel("recorded output")]
+                    };
+                    produce(&output, &args[0]).await?;
+                    Ok(output)
+                })
+            }),
+        );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_deterministic_outputs_survive_normal_and_peek_reply_dispatch() {
+    for receive in ["<-", "<<-"] {
+        let mut manager = InMemoryStoreManager::new();
+        let store = manager.r_space_stores().await.unwrap();
+        let (mut runtime, mut replay, _) = create_runtimes(store, false, &mut Vec::new()).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        install_recorded_service(&runtime, BodyRefs::OLLAMA_MODELS, calls.clone()).await;
+        install_recorded_service(&replay, BodyRefs::OLLAMA_MODELS, calls.clone()).await;
+        let setup = format!(r#"for (@value {receive} @"reply") {{ @"result"!(value) }}"#);
+        for (step, term) in [
+            setup.as_str(),
+            r#"new svc(`rho:ollama:models`) in { svc!("reply") }"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rand = Blake2b512Random::create_from_bytes(&step.to_le_bytes());
+            let played = runtime
+                .evaluate(term, Cost::unsafe_max(), HashMap::new(), rand.clone())
+                .await
+                .unwrap();
+            assert!(played.errors.is_empty(), "{:?}", played.errors);
+            let log = runtime.take_event_log().await;
+            if step == 1 {
+                let recorded = log
+                    .iter()
+                    .flat_map(|event| match event {
+                        Event::IoEvent(IOEvent::Produce(produce)) => std::slice::from_ref(produce),
+                        Event::Comm(comm) => comm.produces.as_slice(),
+                        _ => &[],
+                    })
+                    .filter(|produce| !produce.is_deterministic)
+                    .collect::<Vec<_>>();
+                assert!(!recorded.is_empty());
+                for produce in recorded {
+                    assert!(!produce.failed);
+                    assert_eq!(produce.output_value, vec![
+                        channel("recorded output").encode_to_vec()
+                    ]);
+                }
+            }
+            let replayed = replay_charged(
+                &mut replay,
+                log,
+                term,
+                Cost::unsafe_max(),
+                HashMap::new(),
+                rand,
             )
             .await
             .unwrap();
-        assert!(
-            matches!(result.errors.as_slice(), [InterpreterError::IfConditionTypeError { .. }]),
-            "unexpected errors: {:?}",
-            result.errors
+            assert_eq!(replayed.errors, played.errors);
+            assert_eq!(played.cost, replayed.cost);
+            replay.check_replay_data().await.unwrap();
+            replay.take_event_log().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            runtime.create_checkpoint().await.root,
+            replay.create_checkpoint().await.root
         );
-    })
-    .await;
+        for runtime in [&runtime, &replay] {
+            assert_value(runtime, "result", channel("recorded output")).await;
+            if receive == "<<-" {
+                assert_value(runtime, "reply", channel("recorded output")).await;
+            } else {
+                assert!(runtime.get_data(&channel("reply")).await.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_body_error_does_not_fail_the_non_deterministic_call() {
+    let mut manager = InMemoryStoreManager::new();
+    let store = manager.r_space_stores().await.unwrap();
+    let (mut runtime, mut replay, _) = create_runtimes(store, false, &mut Vec::new()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    install_recorded_service(&runtime, BodyRefs::OLLAMA_MODELS, calls.clone()).await;
+    install_recorded_service(&replay, BodyRefs::OLLAMA_MODELS, calls.clone()).await;
+    let steps = [
+        (
+            r#"for (_ <- @"reply") { if (1) { Nil } else { Nil } }"#,
+            Vec::new(),
+        ),
+        (
+            r#"new svc(`rho:ollama:models`) in { svc!("reply") }"#,
+            vec![InterpreterError::IfConditionTypeError {
+                actual_type: "Int".into(),
+            }],
+        ),
+    ];
+    for (step, (term, expected_errors)) in steps.iter().enumerate() {
+        let rand = Blake2b512Random::create_from_bytes(&step.to_le_bytes());
+        let played = runtime
+            .evaluate(term, Cost::unsafe_max(), HashMap::new(), rand.clone())
+            .await
+            .unwrap();
+        assert_eq!(&played.errors, expected_errors, "play step {step}");
+        let log = runtime.take_event_log().await;
+        if step == 1 {
+            let recorded = log
+                .iter()
+                .flat_map(|event| match event {
+                    Event::IoEvent(IOEvent::Produce(produce)) => std::slice::from_ref(produce),
+                    Event::Comm(comm) => comm.produces.as_slice(),
+                    _ => &[],
+                })
+                .filter(|produce| !produce.is_deterministic || produce.failed)
+                .collect::<Vec<_>>();
+            assert!(!recorded.is_empty());
+            for produce in recorded {
+                assert!(!produce.failed);
+                assert_eq!(produce.output_value, vec![
+                    channel("recorded output").encode_to_vec()
+                ]);
+            }
+        }
+        let replayed = replay_charged(
+            &mut replay,
+            log,
+            term,
+            Cost::unsafe_max(),
+            HashMap::new(),
+            rand,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed.errors, played.errors, "replay step {step}");
+        assert_eq!(played.cost, replayed.cost);
+        replay.check_replay_data().await.unwrap();
+        replay.take_event_log().await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.create_checkpoint().await.root,
+        replay.create_checkpoint().await.root
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn system_reply_registers_joined_bitmask_channels() {
+    let mut manager = InMemoryStoreManager::new();
+    let store = manager.r_space_stores().await.unwrap();
+    let (runtime, _, _) = create_runtimes(store, false, &mut Vec::new()).await;
+    let setup = runtime
+        .evaluate(
+            r#"new t(`rho:system:bitmaskMergeableTag`) in {
+                @(*t, "x")!(1) |
+                for (_ <- @"reply" & @n <- @(*t, "x")) { @"joined"!(n) }
+            }"#,
+            Cost::unsafe_max(),
+            HashMap::new(),
+            Blake2b512Random::create_from_bytes(&[0]),
+        )
+        .await
+        .unwrap();
+    assert!(setup.errors.is_empty(), "{:?}", setup.errors);
+
+    let fired = runtime
+        .evaluate(
+            r#"new hash(`rho:crypto:keccak256Hash`) in { hash!("test".toUtf8Bytes(), "reply") }"#,
+            Cost::unsafe_max(),
+            HashMap::new(),
+            Blake2b512Random::create_from_bytes(&[1]),
+        )
+        .await
+        .unwrap();
+    assert!(fired.errors.is_empty(), "{:?}", fired.errors);
+    assert_value(&runtime, "joined", new_gint_par(1, Vec::new(), false)).await;
+    assert_eq!(
+        fired.mergeable.values().collect::<Vec<_>>(),
+        vec![&MergeType::BitmaskOr],
+        "the joined bitmask channel must be reported by the deploy whose system reply fired the join"
+    );
 }
