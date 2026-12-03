@@ -9,6 +9,7 @@
 // maxParentDepth - the parent-spread validity bound (citability horizon), in blocks
 // deployLifespan - the deploy validity window, in blocks
 // minPhloPrice - the minimum accepted deploy phlo price
+// maxPhloLimit - the largest phlo limit a user deploy may declare
 // posMultiSigPublicKeys - public keys
 // posMultiSigQuorum - how many confirmations are necessary to use multi-sig vault
 /*
@@ -644,6 +645,20 @@ in {
                 }
               } |
               // Peeks at active validator list.
+              // Stake in escrow remains slashable until its successful payout.
+              contract PoS(@"getPendingDelegationTotals", returnCh) = {
+                for (@state <<- stateCh) {
+                  new addDelegator, addPending in {
+                    contract addDelegator(@(_, byValidator), @totals, out) = {
+                      @ListOps!("fold", byValidator.toList(), totals, *addPending, *out)
+                    } |
+                    contract addPending(@(validator, (amount, _)), @totals, out) = {
+                      out!(totals.set(validator, totals.getOrElse(validator, 0n) + amount))
+                    } |
+                    @ListOps!("fold", state.get("pendingUndelegations").toList(), {}, *addDelegator, *returnCh)
+                  }
+                }
+              } |
               contract PoS(@"getWithdrawers", returnCh) = {
                 for (@state <<- stateCh) {
                   returnCh!(state.get("withdrawers"))
@@ -680,12 +695,13 @@ in {
                 returnCh!($$faultToleranceThresholdPpm$$)
               } |
               // Exposes the consensus-critical shard parameters as one tuple:
-              // (maxParentDepth, deployLifespan, minPhloPrice). Validity rules
-              // fork on divergence, so every node reads these back at startup
-              // and runs them regardless of local configuration. Immutable
-              // until an on-chain parameter-upgrade mechanism exists.
+              // (maxParentDepth, deployLifespan, minPhloPrice, epochLength,
+              // maxPhloLimit). Validity rules fork on divergence, so every
+              // node reads these back at startup and runs them regardless of
+              // local configuration. Immutable until an on-chain
+              // parameter-upgrade mechanism exists.
               contract PoS(@"getConsensusParameters", returnCh) = {
-                returnCh!(($$maxParentDepth$$, $$deployLifespan$$, $$minPhloPrice$$))
+                returnCh!(($$maxParentDepth$$, $$deployLifespan$$, $$minPhloPrice$$n, $$epochLength$$, $$maxPhloLimit$$, $$quarantineLength$$))
               } |
               contract PoS(@"getMinimumBond", returnCh) = {
                 returnCh!($$minimumBond$$n)
@@ -716,7 +732,7 @@ in {
                        @userPk          <- userCh) {
                     if (state.get("allBonds").contains(userPk)) {
                       resultCh!(state, (false, "Public key is already bonded."))
-                    } else if (not amount.isBigInt()) {
+                    } else if (not (amount matches BigInt)) {
                       resultCh!(state, (false, "Bond amount must be a BigInt."))
                     } else if (amount <= 0n) {
                       // Bug #5 fix: explicit positive-stake assertion. The
@@ -759,7 +775,7 @@ in {
                   getUser!(deployerId, *userCh) |
                   for (@state, resultCh <- processCh &
                        @delegatorPk      <- userCh) {
-                    if (not amount.isBigInt()) {
+                    if (not (amount matches BigInt)) {
                       resultCh!(state, (false, "Delegation amount must be a BigInt."))
                     } else if (amount <= 0n) {
                       resultCh!(state, (false, "Delegation amount must be positive."))
@@ -861,7 +877,7 @@ in {
                   for (@state, resultCh <- processCh &
                        @delegatorPk      <- userCh &
                        @blockNumber, _, _ <- blockDataCh) {
-                    if (not amount.isBigInt()) {
+                    if (not (amount matches BigInt)) {
                       resultCh!(state, (false, "Undelegation amount must be a BigInt."))
                     } else if (amount <= 0n) {
                       resultCh!(state, (false, "Undelegation amount must be positive."))
@@ -1116,7 +1132,7 @@ in {
                     for (@isValid <- isValidTokenCh) {
                       if (isValid) {
                         for (@(deployerId, initialPaymentAmount) <- currentDeployerData){
-                          if (refundAmount > 0) {
+                          if (refundAmount > 0n) {
                             new vaultAddressCh, transferCh in {
                               vaultAddressOps!("fromDeployerId", deployerId, *vaultAddressCh) |
                               for (@deployerVaultAddress <- vaultAddressCh) {
@@ -1178,38 +1194,29 @@ in {
                                            @(updatedPendingUndelegations, slashedPending) <- strippedPendingCh) {
                                         match state.get("withdrawers").getOrElse(validator, (0n, 0)) {
                                           (withdrawingBond, _) => {
-                                            if (valBond.toBigInt() + withdrawingBond.toBigInt() + valDelegated.toBigInt() + slashedPending <= 0n) {
-                                              stateUpdateCh!(state, (true, Nil))
-                                            } else {
-                                              new transferDoneCh in {
-                                                @posVault!(
-                                                  "transfer",
-                                                  coopMultiVaultAddr,
-                                                  valBond.toBigInt() + withdrawingBond.toBigInt() + valDelegated.toBigInt() + slashedPending,
-                                                  posAuthKey,
-                                                  *transferDoneCh
-                                                ) |
-                                                for (@transferResult <- transferDoneCh) {
-                                                  match transferResult {
-                                                    (true, _) => {
-                                                      stateUpdateCh!({
-                                                        "allBonds"        : state.get("allBonds").set(validator, 0n),
-                                                        "delegations"     : cleanedDelegations,
-                                                        "validatorDelegators" : state.get("validatorDelegators").delete(validator),
-                                                        "delegatedTotals" : state.get("delegatedTotals").delete(validator),
-                                                        "activeValidators": state.get("activeValidators").delete(validator),
-                                                        "committedRewards" : state.get("committedRewards").delete(validator),
-                                                        "delegatorRewards" : cleanedDelegatorRewards,
-                                                        "withdrawers"     : state.get("withdrawers").delete(validator),
-                                                        "pendingWithdrawers": state.get("pendingWithdrawers").delete(validator),
-                                                        "pendingUndelegations": updatedPendingUndelegations,
-                                                        "randomImages"    : state.get("randomImages"),
-                                                        "randomNumbers"   : state.get("randomNumbers")
-                                                      },
-                                                      (true, Nil))
-                                                    }
-                                                    (_, errorMessage) => {
-                                                      stateUpdateCh!(state, (false, "Slash transfer failed: " ++ errorMessage))
+                                            match (valBond + withdrawingBond + valDelegated + slashedPending,
+                                                   state
+                                                     .set("allBonds", state.get("allBonds").delete(validator))
+                                                     .set("delegations", cleanedDelegations)
+                                                     .set("validatorDelegators", state.get("validatorDelegators").delete(validator))
+                                                     .set("delegatedTotals", state.get("delegatedTotals").delete(validator))
+                                                     .set("activeValidators", state.get("activeValidators").delete(validator))
+                                                     .set("committedRewards", state.get("committedRewards").delete(validator))
+                                                     .set("delegatorRewards", cleanedDelegatorRewards)
+                                                     .set("withdrawers", state.get("withdrawers").delete(validator))
+                                                     .set("pendingWithdrawers", state.get("pendingWithdrawers").delete(validator))
+                                                     .set("pendingUndelegations", updatedPendingUndelegations)) {
+                                              (principal, slashedState) => {
+                                                if (principal == 0n) {
+                                                  stateUpdateCh!(slashedState, (true, Nil))
+                                                } else {
+                                                  new transferDoneCh in {
+                                                    @posVault!("transfer", coopMultiVaultAddr, principal, posAuthKey, *transferDoneCh) |
+                                                    for (@result <- transferDoneCh) {
+                                                      match result {
+                                                        (true, _) => { stateUpdateCh!(slashedState, (true, Nil)) }
+                                                        (_, err) => { stateUpdateCh!(state, (false, "Slash transfer failed: " ++ err)) }
+                                                      }
                                                     }
                                                   }
                                                 }
@@ -1388,13 +1395,24 @@ in {
                                       // design/09-bug-fixes-and-rationale.md §9.13
                                       // (theorem t_9_10_withdraw_transfer_failure_safety,
                                       // formal/rocq/slashing/theories/BugFixWithdrawTransferFailure.v).
+                                      // A slashed withdrawer is owed nothing,
+                                      // and a transfer of nothing fails, so
+                                      // it is removed without one.
                                       contract payWithdraw(@(pk, (bonds, quantine)), resultCh) = {
                                         new transferResultCh in {
-                                          payWithdrawer!((pk, bonds.toBigInt() + state.get("committedRewards").getOrElse(pk, 0n)), *transferResultCh) |
-                                          for (@transferResult <- transferResultCh) {
-                                            match transferResult {
-                                              (true, _) => { resultCh!((pk, true)) }
-                                              (_, _)    => { resultCh!((pk, false)) }
+                                          match bonds.toBigInt() + state.get("committedRewards").getOrElse(pk, 0n) {
+                                            amount => {
+                                              if (amount <= 0n) {
+                                                resultCh!((pk, true))
+                                              } else {
+                                                payWithdrawer!((pk, amount), *transferResultCh) |
+                                                for (@transferResult <- transferResultCh) {
+                                                  match transferResult {
+                                                    (true, _) => { resultCh!((pk, true)) }
+                                                    (_, _)    => { resultCh!((pk, false)) }
+                                                  }
+                                                }
+                                              }
                                             }
                                           }
                                         }

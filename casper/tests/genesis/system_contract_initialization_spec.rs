@@ -155,7 +155,7 @@ async fn delegated_stake_is_visible_to_runtime_bonds_and_pos_queries() {
         .expect("Target validator should remain in effective bonds")
         .stake
         .clone();
-    assert_eq!(effective_stake, initial_stake + delegation_amount);
+    assert_eq!(effective_stake.into_bigint(), initial_stake.into_bigint() + delegation_amount);
 
     let query = format!(
         r#"new return, rl(`rho:registry:lookup`), poSCh, delegationsCh in {{
@@ -349,7 +349,7 @@ async fn invalid_blocks_map_stays_empty_for_a_demoted_verdict() {
     // is_slashable narrowing): the block is dropped without entering
     // dag.invalidBlocks.
     let dag = nodes[1].casper.block_dag().await.expect("Should get DAG");
-    let invalid_blocks = dag.invalid_blocks();
+    let invalid_blocks = dag.invalid_blocks().expect("invalid blocks");
 
     let is_in_invalid_blocks = invalid_blocks
         .iter()

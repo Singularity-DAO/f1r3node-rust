@@ -49,8 +49,9 @@ use crate::rust::metrics_constants::{
     RUNTIME_SPAWN_REPLAY_TIME_METRIC, RUNTIME_SPAWN_TIME_METRIC,
 };
 use crate::rust::rholang::replay_runtime::ReplayRuntimeOps;
-use crate::rust::rholang::runtime::RuntimeOps;
+use crate::rust::rholang::runtime::{ConsensusParameters, RuntimeOps};
 use crate::rust::util::bounded_cache::BoundedCache;
+use crate::rust::util::proto_util;
 use crate::rust::util::rholang::interpreter_util::MAX_PARENT_MERGE_SCOPE_BLOCKS;
 use crate::rust::util::rholang::replay_cache::{
     InMemoryReplayCache, ReplayCache, ReplayCacheEntry, ReplayCacheKey,
@@ -274,6 +275,8 @@ pub struct RuntimeManager {
     pub block_index_cache: Arc<BoundedCache<BlockHash, BlockIndex>>,
     pub active_validators_cache: Arc<BoundedCache<StateHash, Vec<Validator>>>,
     pub bonds_cache: Arc<BoundedCache<StateHash, Vec<Bond>>>,
+    pending_delegation_cache: Arc<BoundedCache<StateHash, Vec<Bond>>>,
+    pub quarantined_cache: Arc<BoundedCache<StateHash, Vec<Bond>>>,
     /// Cache for merged parent post-state computation keyed by parent-set snapshot context.
     pub parents_post_state_cache:
         Arc<BoundedCache<ParentsPostStateCacheKey, ParentsPostStateCacheVal>>,
@@ -404,7 +407,6 @@ pub struct MergedPreState {
     /// adjudicated and carries the formation-time duplicate flag. These
     /// travel to the block body as-is; the record IS the consensus content.
     pub rejected_user: Vec<models::rust::casper::protocol::casper_message::RejectedDeploy>,
-    pub rejected_slashes: Vec<crate::rust::merging::rejected_slash::RejectedSlash>,
     /// User sigs whose chains the merge APPLIED from scope: their effects
     /// are in `state`, so executing any of them on top would double-apply.
     /// Empty on the non-merging shapes (genesis, single parent, covering
@@ -495,18 +497,19 @@ impl RuntimeManager {
                     bytes.push(0);
                     match system_deploy {
                         SystemDeployData::Slash {
-                            invalid_block_hash,
+                            evidence,
                             issuer_public_key,
-                            target_activation_epoch,
                         } => {
                             bytes.push(0);
-                            push_len_prefixed(&mut bytes, invalid_block_hash);
+                            push_len_prefixed(
+                                &mut bytes,
+                                &proto_util::commitment_hash(&evidence.first),
+                            );
+                            push_len_prefixed(
+                                &mut bytes,
+                                &proto_util::commitment_hash(&evidence.second),
+                            );
                             push_len_prefixed(&mut bytes, &issuer_public_key.bytes);
-                            // Little-endian is consensus-determined for this
-                            // hash-affecting encoding — every node must agree
-                            // on the bytes fed into the post-state hash. Do
-                            // not switch to big-endian or `to_be_bytes`.
-                            bytes.extend_from_slice(&target_activation_epoch.to_le_bytes());
                         }
                         SystemDeployData::CloseBlockSystemDeployData => {
                             bytes.push(1);
@@ -1155,14 +1158,13 @@ impl RuntimeManager {
             .await
     }
 
-    /// On-chain consensus parameters `(max-parent-depth, deploy-lifespan,
-    /// min-phlo-price)` at `start_hash`, or `None` when the chain's genesis
-    /// predates them. Read once at casper construction (`hash_set_casper`) —
-    /// not cached here.
+    /// On-chain consensus parameters at `start_hash`, or `None` when the
+    /// chain's genesis predates them. Read once at casper construction
+    /// (`hash_set_casper`) — not cached here.
     pub async fn get_consensus_parameters(
         &self,
         start_hash: &StateHash,
-    ) -> Result<Option<(i32, i64, i64)>, CasperError> {
+    ) -> Result<Option<ConsensusParameters>, CasperError> {
         let runtime = self.spawn_runtime().await?;
         let mut runtime_ops = RuntimeOps::new(runtime);
         runtime_ops.get_consensus_parameters(start_hash).await
@@ -1177,6 +1179,45 @@ impl RuntimeManager {
         let mut runtime_ops = RuntimeOps::new(runtime);
         let computed = runtime_ops.compute_bonds(hash).await?;
         self.bonds_cache
+            .insert(hash.clone(), Arc::new(computed.clone()));
+        Ok(computed)
+    }
+
+    /// The stake a slash can take from each validator at `hash`: its bond
+    /// plus any withdrawn stake still in quarantine. Validators with none
+    /// are left out.
+    pub async fn slashable_stakes(
+        &self,
+        hash: &StateHash,
+    ) -> Result<HashMap<Validator, BigInt>, CasperError> {
+        let bonds = self.compute_bonds(hash).await?;
+        let quarantined = self.quarantined_stakes(hash).await?;
+        let mut stakes: HashMap<Validator, BigInt> = HashMap::new();
+        let pending = match self.pending_delegation_cache.get(hash) {
+            Some(cached) => cached,
+            None => {
+                let runtime = self.spawn_runtime().await?;
+                let totals = Arc::new(RuntimeOps::new(runtime).pending_delegation_totals(hash).await?);
+                self.pending_delegation_cache.insert(hash.clone(), totals.clone());
+                totals
+            }
+        };
+        for bond in bonds.into_iter().chain(quarantined).chain(pending.iter().cloned()) {
+            *stakes.entry(bond.validator).or_default() += bond.stake.into_bigint();
+        }
+        stakes.retain(|_, stake| *stake > BigInt::from(0));
+        Ok(stakes)
+    }
+
+    /// Every withdrawn validator at `hash` with the stake it still holds in
+    /// quarantine, until it is paid out.
+    pub async fn quarantined_stakes(&self, hash: &StateHash) -> Result<Vec<Bond>, CasperError> {
+        if let Some(cached) = self.quarantined_cache.get(hash) {
+            return Ok((*cached).clone());
+        }
+        let runtime = self.spawn_runtime().await?;
+        let computed = RuntimeOps::new(runtime).compute_quarantined(hash).await?;
+        self.quarantined_cache
             .insert(hash.clone(), Arc::new(computed.clone()));
         Ok(computed)
     }
@@ -1391,25 +1432,6 @@ impl RuntimeManager {
                 CasperError::KvStoreError(KvStoreError::SerializationError(e.to_string()))
             })?;
         Ok((key_bytes, value_bytes))
-    }
-
-    /// Store a mergeable-channels entry received over the wire. Decodes the
-    /// transported bytes and writes via the typed store. Empty `value_bytes`
-    /// signals "peer had no entry" and is a no-op.
-    pub fn put_mergeable_entry_bytes(
-        &self,
-        key_bytes: Vec<u8>,
-        value_bytes: Vec<u8>,
-    ) -> Result<(), CasperError> {
-        if value_bytes.is_empty() {
-            return Ok(());
-        }
-        let value: Vec<DeployMergeableData> = bincode::deserialize(&value_bytes).map_err(|e| {
-            CasperError::KvStoreError(KvStoreError::SerializationError(e.to_string()))
-        })?;
-        self.mergeable_store
-            .put_one(key_bytes, value)
-            .map_err(CasperError::from)
     }
 
     /// True iff this node already holds the mergeable-channels entry for `block`.
@@ -1639,12 +1661,10 @@ impl RuntimeManager {
      * the time. For some situations, we can just use the value directly for better performance.
      */
     pub fn empty_state_hash_fixed() -> StateHash {
-        // Updated 2026-07-04 for the versioned registry FIP: Step 2 wires
-        // VersionedRegistry.rho into genesis, adding one more contract to
-        // the initial installed set and re-encoding the bootstrap
-        // registry's continuations. Coordinated upgrade required.
-        // (Prior update: 2026-04-29 by Phase 9 of where-clauses-and-match-guards.)
-        hex::decode("facf59ccc55ee2c04802c7399bcff0d15154f70e0d2bc40cf041aac0a89499c1")
+        // Changes whenever the stored encoding of data or continuations
+        // changes, since the bootstrap registry's continuations are part of
+        // the empty state.
+        hex::decode("c4942db60b51dcbb4d9b0bff7542ce4bbfc9631594f93d1113d2d7bf05208979")
             .unwrap()
             .into()
     }
@@ -1678,6 +1698,8 @@ impl RuntimeManager {
                 Self::MAX_ACTIVE_VALIDATORS_CACHE_ENTRIES,
             )),
             bonds_cache: Arc::new(BoundedCache::new(Self::MAX_BONDS_CACHE_ENTRIES)),
+            pending_delegation_cache: Arc::new(BoundedCache::new(Self::MAX_BONDS_CACHE_ENTRIES)),
+            quarantined_cache: Arc::new(BoundedCache::new(Self::MAX_BONDS_CACHE_ENTRIES)),
             parents_post_state_cache: Arc::new(BoundedCache::new(
                 Self::MAX_PARENTS_POST_STATE_CACHE_ENTRIES,
             )),
@@ -1759,8 +1781,42 @@ impl RuntimeManager {
         exploratory_deploy_config: ExploratoryDeployConfig,
         replay_lock: Arc<ReplayLock>,
     ) -> (RuntimeManager, RhoHistoryRepository) {
+        use rspace_plus_plus::rspace::history::cold_gc::NoopColdGc;
+        Self::create_with_history_config_with_cold_gc(
+            store,
+            mergeable_store,
+            mergeable_tags,
+            external_services,
+            exploratory_deploy_config,
+            replay_lock,
+            Arc::new(NoopColdGc),
+        )
+    }
+
+    /// Variant of [`create_with_history_config`][Self::create_with_history_config]
+    /// that wires an explicit cold-store GC implementation (issue
+    /// #1181). The production path reads
+    /// `casper.enable_cold_gc_bookkeeping`: when on, it opens the
+    /// refcount + retention sub-DBs via
+    /// `rspace_store_manager::get_or_create_cold_gc_stores` and
+    /// constructs an `LmdbColdGc`; when off (the default), it passes
+    /// `NoopColdGc` and no sub-DBs are opened.
+    pub fn create_with_history_config_with_cold_gc(
+        store: RSpaceStore,
+        mergeable_store: MergeableStore,
+        mergeable_tags: std::sync::Arc<
+            std::collections::HashMap<
+                Par,
+                rspace_plus_plus::rspace::merger::merging_logic::MergeType,
+            >,
+        >,
+        external_services: ExternalServices,
+        exploratory_deploy_config: ExploratoryDeployConfig,
+        replay_lock: Arc<ReplayLock>,
+        cold_gc: Arc<dyn rspace_plus_plus::rspace::history::cold_gc::ColdGc>,
+    ) -> (RuntimeManager, RhoHistoryRepository) {
         let (rspace, replay_rspace) =
-            RSpace::create_with_replay(store, Arc::new(Box::new(Matcher)))
+            RSpace::create_with_replay_and_cold_gc(store, Arc::new(Box::new(Matcher)), cold_gc)
                 .expect("Failed to create RSpaceWithReplay");
 
         let history_repo = rspace.get_history_repository();

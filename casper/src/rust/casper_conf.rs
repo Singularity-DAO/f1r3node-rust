@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
+use shared::rust::token_amount::TokenAmount;
 
 /// Casper configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,14 +24,17 @@ pub struct CasperConf {
 
     #[serde(rename = "casper-loop-interval", deserialize_with = "de_duration")]
     pub casper_loop_interval: Duration,
-    #[serde(rename = "requested-blocks-timeout", deserialize_with = "de_duration")]
-    pub requested_blocks_timeout: Duration,
     #[serde(rename = "finalization-rate")]
     pub finalization_rate: i32,
     #[serde(rename = "max-number-of-parents")]
     pub max_number_of_parents: i32,
     #[serde(rename = "max-parent-depth")]
     pub max_parent_depth: i32,
+    #[serde(
+        rename = "dag-hot-window-depth",
+        default = "default_dag_hot_window_depth"
+    )]
+    pub dag_hot_window_depth: i64,
     /// Deploy validity window in blocks. Consensus-bearing (expiry and
     /// repeat-deploy validity rules read it), so the genesis value is baked
     /// into the PoS contract and adopted from chain at startup.
@@ -72,7 +75,13 @@ pub struct CasperConf {
     pub genesis_ceremony: GenesisCeremony,
 
     #[serde(rename = "min-phlo-price")]
-    pub min_phlo_price: i64,
+    pub min_phlo_price: TokenAmount,
+
+    /// Largest phlo limit a user deploy may declare. Consensus-bearing (a
+    /// block carrying a deploy above it is invalid), so the genesis value is
+    /// baked into the PoS contract and adopted from chain at startup.
+    #[serde(rename = "max-phlo-limit")]
+    pub max_phlo_limit: i64,
 
     #[serde(rename = "heartbeat")]
     pub heartbeat_conf: HeartbeatConf,
@@ -111,6 +120,9 @@ pub struct CasperConf {
     )]
     pub max_user_deploys_per_block: u32,
 
+    #[serde(rename = "deploy-admission", default)]
+    pub deploy_admission: block_storage::rust::deploy::key_value_deploy_storage::DeployPoolLimits,
+
     /// Enable background garbage collection for mergeable channels.
     /// When enabled, uses safe reachability-based GC (required for multi-parent mode).
     /// When disabled (default), mergeable data is retained.
@@ -136,6 +148,71 @@ pub struct CasperConf {
         default = "default_mergeable_channels_gc_depth_buffer"
     )]
     pub mergeable_channels_gc_depth_buffer: i32,
+
+    /// Delete finalized block bodies from the block store once no honest
+    /// validator can still cite them. Piggybacks on the mergeable-channels
+    /// GC pass: a block is deleted at the same horizon
+    /// (`floor.block_number - block.block_number > max-parent-depth +
+    /// mergeable-channels-gc-depth-buffer`, and every active validator has
+    /// moved past it). Requires `enable-mergeable-channel-gc` to be on.
+    #[serde(
+        rename = "enable-block-store-gc",
+        default = "default_enable_block_store_gc"
+    )]
+    pub enable_block_store_gc: bool,
+
+    /// Mark-and-sweep the `rspace/history` radix-trie LMDB env, deleting
+    /// nodes no retained state root can reach (issue #923, Option D).
+    /// Shipped default off: first release of trie-store-mutating code.
+    /// LMDB file does not shrink when enabled — reclaimed pages are
+    /// reused by future writes; an offline compaction tool would be
+    /// needed to reduce the on-disk footprint. Requires
+    /// `enable-mergeable-channel-gc` for cadence (sweep runs on the same
+    /// loop tick), but deletion is independent and does not require
+    /// `enable-block-store-gc`.
+    #[serde(
+        rename = "enable-history-pruning",
+        default = "default_enable_history_pruning"
+    )]
+    pub enable_history_pruning: bool,
+
+    /// Maintain per-leaf refcounts for the `rspace/cold` leaf store
+    /// (issue #1181). When on, every checkpoint commit walks the new
+    /// root's tree and increments refcounts, and every retention-window
+    /// slide walks each retiring root and decrements. Zero-valued
+    /// entries are physically removed from the refcount sub-DB.
+    /// Bookkeeping only in this release — a future commit lands the
+    /// live GC worker that deletes cold entries once their refcount
+    /// reaches zero.
+    ///
+    /// Shipped default off: first release of cold-store-mutating code,
+    /// and enabling on an existing node triggers a one-time init walk
+    /// that is proportional to the current retention window size.
+    #[serde(
+        rename = "enable-cold-gc-bookkeeping",
+        default = "default_enable_cold_gc_bookkeeping"
+    )]
+    pub enable_cold_gc_bookkeeping: bool,
+
+    /// Run the cold-store GC worker on every history-pruning pass
+    /// (issue #1181, Phase 4). Scans `rspace/cold` and deletes
+    /// entries no retained root references, in place. LMDB does not
+    /// shrink the file — reclaimed pages are reused by future
+    /// writes, so cold stops growing unboundedly but the on-disk
+    /// footprint is set by the high-water mark.
+    ///
+    /// Requires `enable-cold-gc-bookkeeping = true` to be meaningful;
+    /// if set true while bookkeeping is off, the sweep runs against
+    /// a `NoopColdGc` that deletes nothing (safe no-op), but
+    /// operators should fix the misconfiguration.
+    ///
+    /// Shipped default off: layer 2 of the opt-in rollout, enabled
+    /// after bookkeeping has soaked.
+    #[serde(
+        rename = "enable-cold-gc-sweep",
+        default = "default_enable_cold_gc_sweep"
+    )]
+    pub enable_cold_gc_sweep: bool,
 }
 
 fn default_deploy_play_budget() -> Duration { Duration::ZERO }
@@ -165,6 +242,29 @@ fn default_mergeable_channels_gc_interval() -> Duration {
 
 fn default_mergeable_channels_gc_depth_buffer() -> i32 { 10 }
 
+/// Matches the shipped defaults.conf value: a sparse operator conf that
+/// omits the key must not silently disable block-store GC. Public so the
+/// node's config tests pin shipped-vs-fallback agreement.
+pub fn default_enable_block_store_gc() -> bool { true }
+
+/// Default off for the first release. Flip on after a soak run confirms
+/// no `UnknownRootError` regressions. Public so the node's config tests
+/// pin shipped-vs-fallback agreement.
+pub fn default_enable_history_pruning() -> bool { false }
+
+/// Default off for the first release. The init pass on flag flip walks
+/// every currently-retained root's tree, so operators should expect a
+/// startup delay proportional to the retention window on the first run.
+/// Public so the node's config tests pin shipped-vs-fallback agreement.
+pub fn default_enable_cold_gc_bookkeeping() -> bool { false }
+
+/// Default off. Enable only after bookkeeping has been on long enough
+/// for the audit comparator to show a clean report. Flipping this on
+/// alone (without bookkeeping) is harmless but useless.
+pub fn default_enable_cold_gc_sweep() -> bool { false }
+
+fn default_dag_hot_window_depth() -> i64 { 1024 }
+
 /// Round robin dispatcher configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoundRobinDispatcher {
@@ -186,16 +286,10 @@ pub struct GenesisBlockData {
     #[serde(rename = "wallets-file")]
     pub wallets_file: String,
 
-    #[serde(
-        rename = "bond-minimum",
-        with = "models::rust::serde_helpers::decimal_bigint"
-    )]
-    pub bond_minimum: BigInt,
-    #[serde(
-        rename = "bond-maximum",
-        with = "models::rust::serde_helpers::decimal_bigint"
-    )]
-    pub bond_maximum: BigInt,
+    #[serde(rename = "bond-minimum")]
+    pub bond_minimum: TokenAmount,
+    #[serde(rename = "bond-maximum")]
+    pub bond_maximum: TokenAmount,
 
     #[serde(rename = "epoch-length")]
     pub epoch_length: i32,
@@ -243,15 +337,6 @@ pub struct GenesisBlockData {
 pub const MAX_NATIVE_TOKEN_DECIMALS: u32 = 18;
 
 impl GenesisBlockData {
-    pub fn validate_bond_limits(&self) -> Result<(), String> {
-        if self.bond_minimum < BigInt::from(1) || self.bond_maximum < self.bond_minimum {
-            return Err(
-                "bond-minimum must be at least 1 and no greater than bond-maximum".to_string(),
-            );
-        }
-        Ok(())
-    }
-
     /// Validates native-token-* fields. Called during config load so a
     /// misconfigured node fails startup loudly rather than baking bad
     /// values into genesis or serving misleading metadata via `/api/status`.

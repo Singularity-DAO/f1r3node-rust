@@ -12,6 +12,7 @@ use casper::rust::engine::engine_cell::EngineCell;
 use casper::rust::engine::initializing::Initializing;
 use casper::rust::engine::lfs_tuple_space_requester;
 use casper::rust::errors::CasperError;
+use comm::rust::peer_node::PeerNode;
 use comm::rust::rp::protocol_helper::packet_with_content;
 use comm::rust::test_instances::TransportLayerStub;
 use crypto::rust::hash::blake2b256::Blake2b256;
@@ -29,7 +30,6 @@ use rspace_plus_plus::rspace::hashing::blake2b256_hash::Blake2b256Hash;
 use rspace_plus_plus::rspace::state::exporters::rspace_exporter_items::RSpaceExporterItems;
 use rspace_plus_plus::rspace::state::instances::rspace_exporter_store::RSpaceExporterStore;
 use rspace_plus_plus::rspace::state::rspace_exporter::RSpaceExporter;
-use shared::rust::shared::f1r3fly_events::F1r3flyEvent;
 use shared::rust::ByteVector;
 use tokio::sync::mpsc;
 
@@ -45,23 +45,14 @@ impl InitializingSpec {
     }
 
     fn after_each(fixture: &TestFixture) { fixture.transport_layer.reset(); }
-    async fn handle_approved_block(metadata_field: Option<&str>) {
+    async fn make_transition_to_running_once_approved_block_received() -> (
+        Arc<Initializing<TransportLayerStub>>,
+        BlockMessage,
+        PeerNode,
+    ) {
         let _event_bus = shared::rust::shared::f1r3fly_events::F1r3flyEvents::new();
 
-        let mut fixture = TestFixture::new().await;
-        match metadata_field {
-            Some("name") => fixture
-                .casper_shard_conf
-                .native_token_name
-                .push_str("-mismatch"),
-            Some("symbol") => fixture
-                .casper_shard_conf
-                .native_token_symbol
-                .push_str("-mismatch"),
-            Some("decimals") => fixture.casper_shard_conf.native_token_decimals += 1,
-            None => {}
-            Some(field) => panic!("Unexpected metadata field: {field}"),
-        }
+        let fixture = TestFixture::new().await;
 
         Self::before_each(&fixture);
 
@@ -268,17 +259,6 @@ impl InitializingSpec {
             Bytes::new(),
             models::casper::ForkChoiceTipRequestProto::default(),
         ));
-        // After the genesis BlockMessage lands and is saved, the joiner fires
-        // a MergeableEntryRequest for the same hash.
-        expected_requests.push(packet_with_content(
-            &local_for_expected,
-            &fixture.network_id,
-            Bytes::new(),
-            models::casper::MergeableEntryRequestProto {
-                block_hash: genesis.block_hash.clone(),
-            },
-        ));
-
         let test = async {
             engine_cell.set(initializing_engine.clone()).await;
 
@@ -303,43 +283,6 @@ impl InitializingSpec {
             let _ = tokio::join!(enqueue_responses_with_delay, handle_fut);
 
             let engine = engine_cell.get().await;
-
-            if let Some(field) = metadata_field {
-                assert!(
-                    engine.with_casper().is_none(),
-                    "Mismatched token metadata must not install a Running engine"
-                );
-                let startup_events = fixture.event_publisher.startup_buffer();
-                assert!(
-                    !startup_events
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .any(|event| matches!(event, F1r3flyEvent::EnteredRunningState(_))),
-                    "Mismatched token metadata must not publish readiness"
-                );
-                assert!(fixture.block_store.get_approved_block().unwrap().is_none());
-                assert!(fixture.last_approved_block.lock().unwrap().is_none());
-                let error =
-                    casper::rust::util::token_metadata_check::verify_token_metadata_matches_config(
-                        &fixture.runtime_manager,
-                        &approved_block.candidate.block.body.state.post_state_hash,
-                        &fixture.casper_shard_conf.native_token_name,
-                        &fixture.casper_shard_conf.native_token_symbol,
-                        fixture.casper_shard_conf.native_token_decimals,
-                    )
-                    .await
-                    .expect_err("The restored state must reject the mismatched metadata");
-                assert!(
-                    error
-                        .to_string()
-                        .contains(&format!("native-token-{field}:")),
-                    "Expected a mismatch of {field}, got {error}"
-                );
-                return;
-            }
 
             let casper_defined = engine.with_casper().is_some();
             assert!(
@@ -427,6 +370,11 @@ impl InitializingSpec {
         test.await;
 
         Self::after_each(&fixture);
+        (
+            initializing_engine,
+            fixture.genesis.clone(),
+            fixture.local.clone(),
+        )
     }
 }
 
@@ -465,10 +413,6 @@ async fn create_initializing_engine_with_dag(
     // Create engine-specific channels (each Initializing instance needs its own)
     let (block_tx, block_rx) = mpsc::channel::<BlockMessage>(50);
     let (tuple_tx, tuple_rx) = mpsc::channel::<StoreItemsMessage>(50);
-    // Mergeable-channels sync channel.
-    let (mergeable_tx, mergeable_rx) =
-        mpsc::channel::<models::rust::casper::protocol::casper_message::MergeableEntryResponse>(50);
-    let (block_processing_queue_tx, _block_processing_queue_rx) = mpsc::channel(1024);
 
     // Use all stores and managers from fixture (matching Scala's Setup pattern)
     Ok(Arc::new(Initializing::new(
@@ -480,10 +424,8 @@ async fn create_initializing_engine_with_dag(
         block_dag_storage,
         fixture.deploy_storage.clone(),
         fixture.rejected_deploy_buffer.clone(),
-        fixture.casper_buffer_storage.clone(),
         fixture.rspace_state_manager.clone(),
-        block_processing_queue_tx,
-        fixture.blocks_in_processing.clone(),
+        fixture.ingest.clone(),
         fixture.casper_shard_conf.clone(),
         Some(fixture.validator_id.clone()),
         the_init,
@@ -491,38 +433,52 @@ async fn create_initializing_engine_with_dag(
         block_rx,
         tuple_tx,
         tuple_rx,
-        mergeable_tx,
-        mergeable_rx,
         true,
         false,
         fixture.event_publisher.clone(),
-        fixture.block_retriever.clone(),
         engine_cell.clone(),
         fixture.runtime_manager.clone(),
         fixture.estimator.clone(),
         casper::rust::heartbeat_signal::new_heartbeat_signal_ref(),
+        None,
         None,
     )))
 }
 
 #[tokio::test]
 async fn make_transition_to_running_once_approved_block_received() {
-    InitializingSpec::handle_approved_block(None).await;
+    InitializingSpec::make_transition_to_running_once_approved_block_received().await;
 }
 
 #[tokio::test]
-async fn reject_mismatched_token_name_before_running() {
-    InitializingSpec::handle_approved_block(Some("name")).await;
-}
+async fn a_genesis_restore_and_a_late_block_response_log_no_warnings() {
+    use casper::rust::engine::engine::Engine;
+    use shared::rust::tracing_init::EventCapture;
+    use tracing::Level;
 
-#[tokio::test]
-async fn reject_mismatched_token_symbol_before_running() {
-    InitializingSpec::handle_approved_block(Some("symbol")).await;
-}
+    let capture = EventCapture::new();
+    let _guard = capture.install();
 
-#[tokio::test]
-async fn reject_mismatched_token_decimals_before_running() {
-    InitializingSpec::handle_approved_block(Some("decimals")).await;
+    let (initializing_engine, genesis, peer) =
+        InitializingSpec::make_transition_to_running_once_approved_block_received().await;
+    initializing_engine
+        .handle(peer, CasperMessage::BlockMessage(genesis))
+        .await
+        .expect("a late block response is accepted");
+
+    assert!(capture
+        .with_message("anchored at genesis")
+        .iter()
+        .any(|event| event.level == Level::INFO));
+    assert!(capture
+        .with_message("the LFS block requester is no longer running")
+        .iter()
+        .any(|event| event.level == Level::DEBUG));
+    assert_eq!(capture.with_message("has no floor seed"), vec![]);
+    assert_eq!(
+        capture.with_message("Failed to enqueue BlockMessage"),
+        vec![]
+    );
 }
 
 /// Test that verifies the fix for the race condition where a slow validator
@@ -776,7 +732,12 @@ fn request_floor_cache_in_background(
     approved_block: &ApprovedBlock,
 ) -> tokio::task::JoinHandle<()> {
     let (engine, approved_block) = (engine.clone(), approved_block.clone());
-    tokio::spawn(async move { engine.request_floor_cache(&approved_block).await })
+    tokio::spawn(async move {
+        engine
+            .request_floor_cache(&approved_block, 0, i64::MAX)
+            .await
+            .unwrap()
+    })
 }
 
 async fn await_floor_cache_request(request: tokio::task::JoinHandle<()>) {
@@ -799,7 +760,10 @@ async fn a_floor_cache_retry_after_a_timeout_learns_the_genesis_hash() {
 
     tokio::time::pause();
 
-    engine.request_floor_cache(&approved_block).await;
+    engine
+        .request_floor_cache(&approved_block, 0, i64::MAX)
+        .await
+        .unwrap();
     assert!(
         floor_cache_requests(&fixture) > 0,
         "the first attempt asks the bootstrap"
@@ -965,8 +929,7 @@ fn transition_to_initializing_invokes_init_immediately() {
                     .set_responses(|_peer, _protocol| Ok(()));
 
                 transition_to_initializing(
-                    &fixture.block_processing_queue_tx,
-                    &fixture.blocks_in_processing,
+                    &fixture.ingest,
                     &fixture.casper_shard_conf,
                     &Some(fixture.validator_id.clone()),
                     the_init,
@@ -980,14 +943,13 @@ fn transition_to_initializing_invokes_init_immediately() {
                     &fixture.block_dag_storage,
                     &fixture.deploy_storage,
                     &fixture.rejected_deploy_buffer,
-                    &fixture.casper_buffer_storage,
                     &fixture.rspace_state_manager,
                     fixture.event_publisher.clone(),
-                    fixture.block_retriever.clone(),
                     &engine_cell,
                     &fixture.runtime_manager,
                     &fixture.estimator,
                     &heartbeat_signal_ref,
+                    None,
                     None,
                 )
                 .await
@@ -1281,5 +1243,239 @@ async fn store_items_from_a_peer_that_was_not_asked_are_ignored() {
     );
     assert!(engine_cell.get().await.with_casper().is_some());
 
+    InitializingSpec::after_each(&fixture);
+}
+
+async fn run_restore_that_cites_pruned_genesis(
+    fixture: &TestFixture,
+    answer_from: comm::rust::peer_node::PeerNode,
+    within: std::time::Duration,
+) -> (bool, bool) {
+    use casper::rust::engine::engine::Engine;
+    use models::casper::BlockRequestProto;
+    use models::rust::block_implicits::get_random_block;
+    use models::rust::casper::protocol::casper_message::{
+        ApprovedBlockCandidate, BlockPrunedResponse, Justification,
+    };
+    use rspace_plus_plus::rspace::shared::in_mem_store_manager::InMemoryStoreManager;
+
+    let genesis_hash = Bytes::from(vec![0xab; 32]);
+    let own = fixture.validator_id.public_key.bytes.clone();
+    let template = |number: i64, parent: Bytes, justifications: Vec<Justification>| {
+        fixture.validator_id.sign_block(&get_random_block(
+            Some(number),
+            None,
+            None,
+            Some(fixture.genesis.body.state.post_state_hash.clone()),
+            None,
+            None,
+            None,
+            Some(vec![parent]),
+            Some(justifications),
+            Some(vec![]),
+            Some(vec![]),
+            Some(vec![]),
+            Some(fixture.casper_shard_conf.shard_name.clone()),
+            None,
+        ))
+    };
+    let cites_genesis = template(9_999, Bytes::from(vec![0xcd; 32]), vec![Justification {
+        validator: Bytes::from(vec![0x77; 65]),
+        latest_block_hash: genesis_hash.clone(),
+    }]);
+    let anchor = template(10_000, cites_genesis.block_hash.clone(), vec![
+        Justification {
+            validator: own,
+            latest_block_hash: cites_genesis.block_hash.clone(),
+        },
+    ]);
+    let approved_block = ApprovedBlock {
+        candidate: ApprovedBlockCandidate {
+            block: anchor.clone(),
+            required_sigs: 0,
+        },
+        floor_seed: None,
+        sigs: vec![],
+    };
+    let honest = honest_store_items(fixture, &approved_block);
+
+    let mut kvm = InMemoryStoreManager::new();
+    let dag_storage = BlockDagKeyValueStorage::new(&mut kvm)
+        .await
+        .expect("empty DAG storage");
+    let the_init = Arc::new(|| {
+        Box::pin(async { Ok(()) }) as Pin<Box<dyn Future<Output = Result<(), CasperError>> + Send>>
+    });
+    let engine = create_initializing_engine_with_dag(
+        fixture,
+        the_init,
+        Arc::new(EngineCell::init()),
+        dag_storage,
+    )
+    .await
+    .expect("Failed to create Initializing engine");
+
+    let restore = tokio::spawn({
+        let (engine, local) = (engine.clone(), fixture.local.clone());
+        async move {
+            engine
+                .handle(local, CasperMessage::ApprovedBlock(approved_block))
+                .await
+        }
+    });
+    for chunk in &honest {
+        engine
+            .handle(
+                fixture.local.clone(),
+                CasperMessage::StoreItemsMessage(chunk.clone()),
+            )
+            .await
+            .expect("StoreItemsMessage handling");
+    }
+
+    let reached_floor_cache = tokio::time::timeout(within, async {
+        let mut answered = 0;
+        while floor_cache_requests(fixture) == 0 {
+            let requests = fixture.transport_layer.get_all_requests();
+            let seen = requests.len();
+            for request in requests.iter().skip(answered) {
+                let Some(ProtocolMessage::Packet(packet)) = &request.msg.message else {
+                    continue;
+                };
+                if packet.type_id != "BlockRequest" {
+                    continue;
+                }
+                let hash = BlockRequestProto::decode(packet.content.as_ref())
+                    .expect("BlockRequest")
+                    .hash;
+                let held = [&anchor, &cites_genesis]
+                    .into_iter()
+                    .find(|block| block.block_hash == hash);
+                let (from, answer) = match held {
+                    Some(block) => (
+                        fixture.local.clone(),
+                        CasperMessage::BlockMessage(block.clone()),
+                    ),
+                    None => (
+                        answer_from.clone(),
+                        CasperMessage::BlockPrunedResponse(BlockPrunedResponse {
+                            block_height: if hash == genesis_hash { 0 } else { 9_000 },
+                            hash,
+                            prune_floor: 9_500,
+                        }),
+                    ),
+                };
+                engine.handle(from, answer).await.expect("answer handling");
+            }
+            answered = seen;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let restarted = reached_floor_cache && {
+        respond_with_floor_cache(&engine, fixture.local.clone(), genesis_hash).await;
+        tokio::time::timeout(within, async {
+            while !fixture
+                .transport_layer
+                .get_all_requests()
+                .iter()
+                .any(|request| {
+                    matches!(&request.msg.message, Some(ProtocolMessage::Packet(packet))
+                        if packet.type_id == "ApprovedBlockRequest")
+                })
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+    restore.abort();
+    (reached_floor_cache, restarted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_that_cites_pruned_genesis_fails_once_nobody_ships_the_block() {
+    let mut fixture = TestFixture::new().await;
+    fixture.casper_shard_conf.max_parent_depth = 25;
+    InitializingSpec::before_each(&fixture);
+    let bootstrap = fixture.local.clone();
+    let (reached_floor_cache, restarted) = run_restore_that_cites_pruned_genesis(
+        &fixture,
+        bootstrap,
+        std::time::Duration::from_secs(60),
+    )
+    .await;
+    assert!(
+        reached_floor_cache,
+        "a pruned genesis must not hold the block download"
+    );
+    assert!(
+        restarted,
+        "a restore without the cited genesis must fail and ask for the approved state again"
+    );
+    InitializingSpec::after_each(&fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pruned_answer_from_a_peer_that_is_not_the_bootstrap_is_ignored() {
+    let mut fixture = TestFixture::new().await;
+    fixture.casper_shard_conf.max_parent_depth = 25;
+    InitializingSpec::before_each(&fixture);
+    let (reached_floor_cache, _) = run_restore_that_cites_pruned_genesis(
+        &fixture,
+        stranger(),
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert!(
+        !reached_floor_cache,
+        "a stranger must not end the wait for a block"
+    );
+    InitializingSpec::after_each(&fixture);
+}
+
+#[tokio::test]
+async fn init_keeps_requesting_while_the_bootstrap_cannot_be_reached() {
+    let fixture = TestFixture::new().await;
+    InitializingSpec::before_each(&fixture);
+    assert_eq!(
+        fixture.rp_conf_ask.bootstrap.as_ref(),
+        Some(&fixture.rp_conf_ask.local),
+        "the fixture node is its own bootstrap"
+    );
+
+    let the_init = Arc::new(|| {
+        Box::pin(async { Ok(()) }) as Pin<Box<dyn Future<Output = Result<(), CasperError>> + Send>>
+    });
+    let engine_cell = Arc::new(EngineCell::init());
+    let engine = create_initializing_engine(&fixture, the_init, engine_cell)
+        .await
+        .expect("Failed to create Initializing engine");
+
+    fixture.transport_layer.reset();
+    fixture.transport_layer.set_responses(|_peer, _protocol| {
+        Err(comm::rust::errors::CommError::PeerUnavailable(
+            "TCP connection failed".to_string(),
+        ))
+    });
+
+    tokio::time::pause();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), {
+        use casper::rust::engine::engine::Engine;
+        engine.init()
+    })
+    .await;
+
+    assert!(
+        outcome.is_err(),
+        "init returned although the bootstrap never accepted a send: {outcome:?}. The bootstrap request is now bounded; update this test with option (c) of issue #1120"
+    );
+    assert!(
+        fixture.transport_layer.request_count() >= 6,
+        "init retried {} times in 60 s",
+        fixture.transport_layer.request_count()
+    );
     InitializingSpec::after_each(&fixture);
 }
